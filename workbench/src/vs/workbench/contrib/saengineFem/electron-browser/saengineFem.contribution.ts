@@ -6,14 +6,13 @@
 import { IntervalTimer } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
-import { isAbsolute } from '../../../../base/common/path.js';
 import { joinPath } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { IModelService } from '../../../../editor/common/services/model.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { Action2, registerAction2 } from '../../../../platform/actions/common/actions.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
-import { EngineMethod, IBoqComputeRequest, IBuildingIfcRequest, IFemDeriveRequest, IFemSolverService, IMepServiceParams, ISoilBearingRequest, IStructureGeometry, IStructureScriptResult, LibraryFileKind, MepServiceMethod, OfficeMethod } from '../../../../platform/saengine/common/femSolver.js';
+import { IBoqComputeRequest, IBuildingIfcRequest, IFemDeriveRequest, IFemSolverService, IMepServiceParams, IStructureGeometry, IStructureScriptResult, MepServiceMethod, OfficeMethod } from '../../../../platform/saengine/common/femSolver.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { Extensions as ConfigurationExtensions, ConfigurationScope, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
@@ -29,9 +28,7 @@ import { ISaengineProjectService, partById } from '../../../services/saenginePro
 import { resultsFolder } from '../browser/femResultsBar.js';
 import { CFD_CANCEL_COMMAND, CFD_DETECT_COMMAND, CFD_OPENFOAM_SETTING, CFD_RESULTS_COMMAND, CFD_START_COMMAND, CFD_STATUS_COMMAND, CFD_WRITE_COMMAND, CFD_WSL_SETTING } from '../browser/femCfdWind.js';
 import { FemModelEditorInput } from '../browser/femModelEditorInput.js';
-import { MAP_TILE_ATTRIBUTION_SETTING, MAP_TILE_URL_SETTING, QGIS_PROGRAM_SETTING } from '../../saengineSoil/browser/soilDocument.js';
-import { OSM_TILE_URL } from '../../saengineSoil/browser/soilMap.js';
-import { FEM_OUTPUT_CHANNEL_ID, FEM_PYTHON_SETTING, FemAnalysisRunner } from './femAnalysisRunner.js';
+import { FEM_OUTPUT_CHANNEL_ID, FemAnalysisRunner } from './femAnalysisRunner.js';
 
 const category = localize2('saengine.category', "SAEngine");
 
@@ -40,38 +37,6 @@ Registry.as<IConfigurationRegistry>(ConfigurationExtensions.Configuration).regis
 	title: localize('saengine.configurationTitle', "SAEngine"),
 	type: 'object',
 	properties: {
-		[FEM_PYTHON_SETTING]: {
-			type: 'string',
-			default: '',
-			// A program SAEngine starts: only from this machine's settings, never from a project's
-			// .vscode/settings.json (a received project could name any program there).
-			scope: ConfigurationScope.MACHINE,
-			restricted: true,
-			markdownDescription: localize('saengine.python.path', "Python 3.12 interpreter with the `saengine` and `opensees-studio` packages installed. When empty, an installed SAEngine uses its bundled Python (`resources/python`), and SAEngine run from the sources uses the `.venv` next to them."),
-		},
-		// The map's tiles are fetched from this address: only from this machine's settings, so a
-		// received project cannot send the site's position to a server of its choosing.
-		[MAP_TILE_URL_SETTING]: {
-			type: 'string',
-			default: OSM_TILE_URL,
-			scope: ConfigurationScope.MACHINE,
-			restricted: true,
-			markdownDescription: localize('saengine.map.tileUrl', "Address of the map tiles of 1 Soil Report's site map, with `{z}`, `{x}` and `{y}` (for example `https://tile.openstreetmap.org/{z}/{x}/{y}.png`, the default). OpenStreetMap's tiles are © OpenStreetMap contributors (ODbL) and are for light use under its [tile usage policy](https://operations.osmfoundation.org/policies/tiles/): SAEngine shows the attribution, identifies itself and lets the tiles be cached. For heavy use, an office-wide installation or offline work, use your own tile server or a commercial provider and set its address and attribution here. Without a connection the map shows the coordinates and the building outline only."),
-		},
-		[MAP_TILE_ATTRIBUTION_SETTING]: {
-			type: 'string',
-			default: '',
-			scope: ConfigurationScope.MACHINE,
-			markdownDescription: localize('saengine.map.tileAttribution', "The attribution shown on the site map for the tiles of `#saengine.map.tileUrl#` when it is not OpenStreetMap (OpenStreetMap's own attribution is always shown for its tiles)."),
-		},
-		[QGIS_PROGRAM_SETTING]: {
-			type: 'string',
-			default: '',
-			// A program SAEngine starts: only from this machine's settings.
-			scope: ConfigurationScope.MACHINE,
-			restricted: true,
-			markdownDescription: localize('saengine.qgis.program', "The QGIS that **Open in QGIS** starts (the full path of `qgis-bin.exe`, `qgis-ltr-bin.exe` or an OSGeo4W `qgis.bat`). When empty, an installed QGIS is looked for (the Windows uninstall entries, Program Files and OSGeo4W). QGIS is not part of SAEngine."),
-		},
 		// Alpha 9 L3: the user's own OpenFOAM, which SAEngine runs: only from this machine's settings.
 		[CFD_OPENFOAM_SETTING]: {
 			type: 'string',
@@ -123,40 +88,6 @@ registerAction2(class extends Action2 {
 			await editorService.openEditor(new FemModelEditorInput(model), { pinned: true });
 		}
 	}
-});
-
-registerAction2(class extends Action2 {
-	constructor() {
-		super({
-			id: 'saengine.checkPythonRuntime',
-			title: localize2('femCheckRuntime', "Check Python Runtime"),
-			category,
-			f1: true,
-		});
-	}
-
-	override async run(accessor: ServicesAccessor): Promise<void> {
-		await accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).checkRuntime();
-	}
-});
-
-/**
- * Full rule check of a library file by the Python models, for the visual library editors.
- * Internal: the editors call it by id so they also work where no Python backend exists.
- */
-CommandsRegistry.registerCommand('saengine.library.check', async (accessor, kind: LibraryFileKind, text: string, materialsText?: string) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).checkLibrary(python, kind, text, materialsText, accessor.get(ISaengineProjectService).project?.root.fsPath);
-});
-
-/**
- * U2: the input guardrails with the code pack limits of the project at `projectRoot` (default:
- * the open one) filled in, `{rules}` (`saengine.library.guardrails.resolved_rules`). Internal:
- * the project code contribution asks it when a project opens or its settings change.
- */
-CommandsRegistry.registerCommand('saengine.library.limits', async (accessor, projectRoot?: string) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'library/limits', { projectRoot: projectRoot ?? accessor.get(ISaengineProjectService).project?.root.fsPath });
 });
 
 /**
@@ -372,84 +303,6 @@ CommandsRegistry.registerCommand('saengine.boq.templates', async accessor => {
 CommandsRegistry.registerCommand('saengine.boq.writeXlsx', async (accessor, target: URI, args: { boqText: string; ratesText?: string; carbonText?: string; title?: string; settingsText?: string }) => {
 	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
 	return accessor.get(IFemSolverService).engine(python, 'boq/exportXlsx', { ...args, path: target.fsPath });
-});
-
-/**
- * The soil report's results (`saengine.soil.soil_report`, returned as it is: the editor reads
- * it). Internal: the Soil Report editor calls it by id.
- */
-CommandsRegistry.registerCommand('saengine.soil.compute', async (accessor, args: { soilText: string; settingsText?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	// The project folder: the settings' code pack may be one of the project's own.
-	return accessor.get(IFemSolverService).soilReport(python, args.soilText, args.settingsText, accessor.get(ISaengineProjectService).project?.root.fsPath);
-});
-
-/**
- * Equivalent-linear 1D site response (`saengine.soil.site_response.run_site_response`).
- * Internal: the Soil Report editor calls it by id.
- */
-CommandsRegistry.registerCommand('saengine.soil.runSiteResponse', async (accessor, args: {
-	readonly soilText: string;
-	readonly settingsText?: string;
-	readonly borehole?: string;
-	readonly curveSet?: string;
-	readonly bedrockVs?: number;
-	readonly motionSource?: string;
-	readonly maxIterations?: number;
-}) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'soil/siteResponse', {
-		soilText: args.soilText,
-		settingsText: args.settingsText,
-		borehole: args.borehole,
-		curveSet: args.curveSet,
-		bedrockVs: args.bedrockVs,
-		motionSource: args.motionSource,
-		maxIterations: args.maxIterations,
-		projectRoot: accessor.get(ISaengineProjectService).project?.root.fsPath,
-	});
-});
-
-/**
- * Boreholes of a CSV or Excel file merged into the soil report: `{text, problems?}` with the
- * import's remarks (beyond the boreholes added) as `problems`, or `{problems}` when nothing
- * was imported. Internal: the Soil Report editor calls it by id.
- */
-CommandsRegistry.registerCommand('saengine.soil.import', async (accessor, args: { path: string; soilText?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	const result = await accessor.get(IFemSolverService).importSoil(python, args.path, args.soilText);
-	if (!result.text) {
-		return { problems: result.problems ?? [] };
-	}
-	const remarks = (result.notes ?? []).filter(note => !/: added \(/.test(note));
-	return { text: result.text, notes: result.notes ?? [], problems: remarks.length ? remarks : undefined };
-});
-
-/** Writes the borehole import template. Internal: the Soil Report editor calls it by id. */
-CommandsRegistry.registerCommand('saengine.soil.template', async (accessor, args: { path: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).soilTemplate(python, args.path);
-});
-
-/** Writes the soil report's boreholes as AGS4 or DIGGS (alpha 9 L8). Internal: the Soil Report editor calls it by id. */
-CommandsRegistry.registerCommand('saengine.soil.export', async (accessor, args: { path: string; soilText: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).exportSoil(python, args.path, args.soilText);
-});
-
-/** Net allowable bearing pressure of one footing from the soil report (lengths in mm). */
-CommandsRegistry.registerCommand('saengine.soil.allowableBearing', async (accessor, request: ISoilBearingRequest) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).soilAllowableBearing(python, { ...request, projectRoot: request.projectRoot ?? accessor.get(ISaengineProjectService).project?.root.fsPath });
-});
-
-/**
- * Where the site class and the allowable bearing pressure come from (the soil report or the
- * settings). Internal: the Project Settings editor calls it by id.
- */
-CommandsRegistry.registerCommand('saengine.soil.sources', async (accessor, args: { soilText?: string; settingsText?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).soilSources(python, args.soilText, args.settingsText, accessor.get(ISaengineProjectService).project?.root.fsPath);
 });
 
 /** The design report of the project, PDF or Word. Internal: the report commands call it by id. */
@@ -951,52 +804,6 @@ CommandsRegistry.registerCommand('saengine.design.analysisChanged', async (acces
 });
 
 /**
- * 1 Soil Report's site map (`saengine.gis.site`): where the site, the boreholes and the
- * building are in WGS 84 with the nearest BNBC town, the GeoJSON/GeoPackage exchange with
- * QGIS, and Open in QGIS (when it is installed; QGIS is not bundled). Internal: the Soil Report
- * editor calls them by id.
- */
-CommandsRegistry.registerCommand('saengine.soil.location', async (accessor, args: { readonly soilText: string; readonly bimText?: string; readonly settingsText?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'soil/location', { soilText: args.soilText, bimText: args.bimText, settingsText: args.settingsText, projectRoot: accessor.get(ISaengineProjectService).project?.root.fsPath });
-});
-
-/** The plot and its envelope in project mm, and the floor plan's members outside them (Floor Plan warnings). */
-CommandsRegistry.registerCommand('saengine.soil.plotCheck', async (accessor, args: { readonly soilText: string; readonly floorPlanText: string; readonly objectsText?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'soil/plotCheck', { soilText: args.soilText, floorPlanText: args.floorPlanText, objectsText: args.objectsText });
-});
-
-CommandsRegistry.registerCommand('saengine.soil.gisExport', async (accessor, args: { readonly projectRoot: string; readonly format: 'geojson' | 'gpkg'; readonly outPath: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'soil/gisExport', { projectRoot: args.projectRoot, format: args.format, outPath: args.outPath });
-});
-
-CommandsRegistry.registerCommand('saengine.soil.gisImport', async (accessor, args: { readonly path: string; readonly soilText?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'soil/gisImport', { path: args.path, soilText: args.soilText });
-});
-
-/** The QGIS Open in QGIS would start (the machine setting, else an installed one), or null. */
-CommandsRegistry.registerCommand('saengine.soil.qgisProgram', async accessor => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	const configured = accessor.get(IConfigurationService).getValue<string>(QGIS_PROGRAM_SETTING)?.trim();
-	const solver = accessor.get(IFemSolverService);
-	// The program is checked again where it is started (openInQgis): it must exist.
-	if (configured && isAbsolute(configured) && await accessor.get(IFileService).exists(URI.file(configured))) {
-		return configured;
-	}
-	const found = await solver.engine(python, 'soil/qgisProgram', {});
-	return typeof found === 'string' ? found : null;
-});
-
-CommandsRegistry.registerCommand('saengine.soil.openInQgis', async (accessor, args: { readonly path: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	const program = accessor.get(IConfigurationService).getValue<string>(QGIS_PROGRAM_SETTING);
-	return accessor.get(IFemSolverService).openInQgis(python, { path: args.path, program });
-});
-
-/**
  * The structural drawings of `11 Exports/Drawings` (`saengine.pipeline.drawings`): generate
  * (detailing, bar bending schedule, sheet DXFs, the PDF set and the previews; seconds to minutes,
  * in a backend worker thread, its step shown in the window's progress), and list (the last
@@ -1074,12 +881,6 @@ CommandsRegistry.registerCommand('saengine.export.e2k', async (accessor, args: {
 		...(args.units ? { units: args.units } : {}),
 		...(args.lateral ? { lateral: args.lateral } : {}),
 	});
-});
-
-/** Generic U3 RPC bridge for domain data panels in the browser workbench layer. */
-CommandsRegistry.registerCommand('saengine.engine.request', async (accessor, method: EngineMethod, params?: object) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, method, params ?? {});
 });
 
 /**

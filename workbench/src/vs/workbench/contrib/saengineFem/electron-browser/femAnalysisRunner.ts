@@ -6,8 +6,6 @@
 import { DeferredPromise } from '../../../../base/common/async.js';
 import { CancellationTokenSource } from '../../../../base/common/cancellation.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
-import { join } from '../../../../base/common/path.js';
-import { isWindows } from '../../../../base/common/platform.js';
 import { basename } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
 import { localize } from '../../../../nls.js';
@@ -21,9 +19,9 @@ import { resultsFolder } from '../browser/femDesign.js';
 import { errorSummary, IFemRunOptions, IFemRunOutcome, IFemRunTracker } from '../browser/femResultsBar.js';
 import { INativeWorkbenchEnvironmentService } from '../../../services/environment/electron-browser/environmentService.js';
 import { IOutputService } from '../../../services/output/common/output.js';
+import { pythonPath, reportPythonError } from '../../saengineProject/electron-browser/pythonRuntime.js';
 
 export const FEM_OUTPUT_CHANNEL_ID = 'saengine.fem.analysis';
-export const FEM_PYTHON_SETTING = 'saengine.python.path';
 
 interface ICasePick extends IQuickPickItem {
 	readonly caseId: number;
@@ -49,34 +47,8 @@ export class FemAnalysisRunner {
 		@IFemRunTracker private readonly runTracker: IFemRunTracker,
 	) { }
 
-	/**
-	 * The interpreter set in `saengine.python.path`; else, in an installed build, the Python
-	 * bundled by the installer at `<install>/resources/python` (the app root is
-	 * `<install>/resources/app`); else, running from sources, the repository `.venv` next to the
-	 * workbench folder. The renderer cannot check files, so the layout decides: an installed
-	 * build always carries its bundled Python (scripts/build-installer.ps1).
-	 */
 	resolvePython(): string {
-		const configured = this.configurationService.getValue<string>(FEM_PYTHON_SETTING)?.trim();
-		if (configured) {
-			return configured;
-		}
-		if (this.environmentService.isBuilt) {
-			const bundled = join(this.environmentService.appRoot, '..', 'python');
-			return isWindows ? join(bundled, 'python.exe') : join(bundled, 'bin', 'python3');
-		}
-		const venv = join(this.environmentService.appRoot, '..', '.venv');
-		return isWindows ? join(venv, 'Scripts', 'python.exe') : join(venv, 'bin', 'python');
-	}
-
-	async checkRuntime(): Promise<void> {
-		const python = this.resolvePython();
-		try {
-			const info = await this.solverService.getBackendInfo(python);
-			this.notificationService.info(localize('femRuntime.ok', "SAEngine backend ready: Python {0}, OpenSeesPy {1}, opensees-studio {2} ({3}).", info.python, info.openseespy ?? '?', info.openseesStudio ?? '?', python));
-		} catch (error) {
-			this.reportBackendError(python, error);
-		}
+		return pythonPath(this.configurationService, this.environmentService);
 	}
 
 	/** The result tables of `model`'s last run, for the FEM editor's tables panel and export. */
@@ -130,7 +102,7 @@ export class FemAnalysisRunner {
 			validation = await this.solverService.validateProject(python, projectPath);
 		} catch (error) {
 			if (!options.quiet) {
-				this.reportBackendError(python, error);
+				reportPythonError(this.notificationService, this.commandService, python, error);
 			}
 			return { status: 'unavailable', cases: 0, message: errorSummary(error) };
 		}
@@ -315,23 +287,6 @@ export class FemAnalysisRunner {
 		} finally {
 			disposables.dispose();
 		}
-	}
-
-	private reportBackendError(python: string, error: unknown): void {
-		this.notificationService.notify({
-			severity: Severity.Error,
-			message: localize('femRuntime.failed', "The SAEngine Python backend is not available ({0}): {1}. Set \"{2}\" to a Python 3.12 interpreter with saengine installed.", python, error instanceof Error ? error.message : String(error), FEM_PYTHON_SETTING),
-			actions: {
-				primary: [{
-					id: 'saengine.fem.openPythonSetting',
-					label: localize('femRuntime.openSetting', "Open Setting"),
-					tooltip: '',
-					class: undefined,
-					enabled: true,
-					run: () => this.commandService.executeCommand('workbench.action.openSettings', FEM_PYTHON_SETTING),
-				}],
-			},
-		});
 	}
 
 	private showLogAction() {
