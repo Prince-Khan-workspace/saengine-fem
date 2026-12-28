@@ -19,6 +19,7 @@ from saengine.features import (
     table,
     text,
 )
+from saengine.features import table_results as tr
 from saengine.features.fem_common import (
     combination_pairs,
     concrete_rebar_defaults,
@@ -26,16 +27,56 @@ from saengine.features.fem_common import (
     load_settings,
     require_results,
 )
+from saengine.features.fem_loads import chosen_results, unread_combinations
 from saengine.fem import (
     combinations,
     concrete_time,
-    result_tables,
     settlement,
 )
 from saengine.fem import (
     floor_vibration as fem_floor_vibration,
 )
 from saengine.report.clauses import in_force
+
+#: A reaction this small [kN] is rounding, not uplift.
+UPLIFT_TOLERANCE_KN = 0.01
+
+
+def _entry_ends(row: dict[str, Any], name: str) -> tuple[float, float]:
+    """The least and greatest value of one component: a response spectrum result has both, a
+    single result has the same value twice."""
+    if name in row:
+        return float(row[name]), float(row[name])
+    return float(row[f"{name}min"]), float(row[f"{name}max"])
+
+
+def _drifting_storeys(
+    ctx: FeatureContext, case_filter: str
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """(case, level) of every storey with a drift; the base has none."""
+    out_dir, model_path = require_results(ctx)
+    wanted = case_filter.strip().lower()
+    cases = story_results.view(out_dir, model_path)["cases"]
+    # A code ("WX") names one case; other text finds every label that holds it.
+    chosen = [c for c in cases if c["code"].lower() == wanted] or [
+        c for c in cases if wanted in c["label"].lower()
+    ]
+    found = [(c, lv) for c in chosen for lv in c["levels"] if "driftX" in lv or "driftY" in lv]
+    if not found:
+        raise FeatureInputError(
+            f"The last analysis has no storey drifts{f' for {case_filter.strip()}' if wanted else ''}."
+        )
+    return found
+
+
+def _deflection_limits() -> Any:
+    """The deflection limits of the code pack in force."""
+    try:
+        return deflection.DeflectionLimits.from_pack()
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise FeatureInputError(
+            "The code pack in force has no span and deflection limits of this kind."
+        ) from error
 
 
 @feature(
@@ -58,16 +99,17 @@ def deflection_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
     icr = ig * 0.35
     ec = 4700.0 * math.sqrt(values["fcMpa"])
     with in_force(ctx.root):
+        divisor = _deflection_limits().live_floor
         method = deflection.inertia_method()
         mcr = deflection.cracking_moment(values["fcMpa"], ig, h / 2.0)
         ie = deflection.effective_inertia(values["maKnm"] * 1e6, mcr, ig, icr, method=method)
     delta_mm = (5.0 / 48.0) * (values["maKnm"] * 1e6) * L**2 / (ec * ie)
-    limit_mm = L / 360.0
+    limit_mm = L / divisor
     rows = [
         {"metric": "Cracking moment Mcr [kN·m]", "value": mcr / 1e6},
         {"metric": "Effective inertia ratio Ie/Ig", "value": ie / ig},
         {"metric": "Short-term deflection [mm]", "value": delta_mm},
-        {"metric": "Allowable L/360 [mm]", "value": limit_mm},
+        {"metric": f"Allowable L/{divisor:g} [mm]", "value": limit_mm},
     ]
     return result(
         summary={
@@ -81,7 +123,16 @@ def deflection_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
                 "Serviceability deflection check", [("metric", "Metric"), ("value", "Value")], rows
             )
         ],
-        notes=[f"Effective inertia method from active code pack: {method}."],
+        notes=[
+            (
+                f"Effective inertia method from active code pack: {method}. The limit is the code "
+                "pack's for live load on floors."
+            ),
+            (
+                "A trial for one uniformly loaded simple span, with a cracked inertia of 0.35 Ig "
+                "assumed. The design run checks the real beams with their own bars."
+            ),
+        ],
     )
 
 
@@ -109,7 +160,12 @@ def deflection_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
 def span_ratios(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Check beam/slab span-to-depth ratio L/h against code minimum thickness limits."""
     _, fy = concrete_rebar_defaults(ctx)
-    limits_map = {"simply": 16.0, "oneEnd": 18.5, "bothEnds": 21.0, "cantilever": 8.0}
+    with in_force(ctx.root):
+        limits = _deflection_limits()
+    limits_map = dict(
+        zip(("simply", "oneEnd", "bothEnds"), limits.beam_divisors, strict=True),
+        cantilever=limits.cantilever_beam,
+    )
     lim = limits_map[values["support"]] * (0.4 + fy / 700.0)
     actual = values["spanMm"] / values["depthMm"]
     h_min = values["spanMm"] / lim
@@ -366,8 +422,12 @@ def crack_width(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
             values["momentKnm"] * 1e6,
             fc,
         )
-        wmax = crack_control.wmax(values["exposure"]) or 0.3
-    wk = float(getattr(cw, "wk", None) or getattr(cw, "width", 0.0) or 0.0)
+        wmax = crack_control.wmax(values["exposure"])
+    if wmax is None:
+        raise FeatureInputError(
+            f"The code pack in force has no crack width limit for {values['exposure']}."
+        )
+    wk = float(cw.wk)
     rows = [{"exposure": values["exposure"], "wkMm": wk, "wmaxMm": wmax, "ok": wk <= wmax}]
     return result(
         summary={"wkMm": wk, "wmaxMm": wmax, "passes": wk <= wmax},
@@ -485,41 +545,52 @@ def creep_shrinkage(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     "femServiceability.storeyDriftRatio",
     "Storey Drift Ratio",
     part="fem",
-    fields=[],
+    fields=[text("caseFilter", "Case filter (blank = every case)", "")],
     requires_project=True,
 )
 def storey_drift_ratio(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compute inter-storey drift ratio per level from 08 FEM/model.results and flag governing value."""
-    out_dir, model_path = require_results(ctx)
-    resp = story_results.view(out_dir, model_path)
-    rows = []
-    peak = 0.0
-    gov = "-"
-    for c in resp.get("cases", []):
-        for lv in c.get("levels", []):
-            dr = max(abs(float(lv.get("driftX", 0.0))), abs(float(lv.get("driftY", 0.0))))
-            if dr > peak:
-                peak = dr
-                gov = f"{c.get('label')} @ {lv.get('name')}"
-            rows.append(
-                {
-                    "case": str(c.get("label", "")),
-                    "level": str(lv.get("name", "")),
-                    "driftRatio": dr,
-                }
-            )
-    if not rows:
-        raise FeatureInputError("No storey drift results found in 08 FEM/model.results.")
+    """The drift ratio of every storey in each load case, with the largest one named."""
+    rows = [
+        {
+            "case": case["label"],
+            "level": lv["name"],
+            "driftX": lv.get("driftX"),
+            "driftY": lv.get("driftY"),
+            "driftRatio": max(abs(lv.get("driftX") or 0.0), abs(lv.get("driftY") or 0.0)),
+        }
+        for case, lv in _drifting_storeys(ctx, values["caseFilter"])
+    ]
+    for row in rows:
+        # Ratios are small: h / 385 reads better than 0.0026.
+        row["hOverDrift"] = 1 / row["driftRatio"] if row["driftRatio"] > 1e-6 else None
+    top = max(rows, key=lambda r: r["driftRatio"])
     return result(
-        summary={"peakDriftRatio": peak, "governingLocation": gov},
+        summary={
+            "peakDriftRatio": top["driftRatio"],
+            "governingCase": top["case"],
+            "governingStorey": top["level"],
+            "direction": "X" if abs(top["driftX"] or 0.0) >= abs(top["driftY"] or 0.0) else "Y",
+        },
         tables=[
             table(
                 "Storey drift ratios",
-                [("case", "Case"), ("level", "Storey"), ("driftRatio", "Drift Ratio")],
+                [
+                    ("case", "Case"),
+                    ("level", "Storey"),
+                    ("driftX", "Drift X / h"),
+                    ("driftY", "Drift Y / h"),
+                    ("driftRatio", "Larger"),
+                    ("hOverDrift", "h / drift"),
+                ],
                 rows,
             )
         ],
-        notes=["Highlights the maximum inter-storey drift ratio across all solved cases."],
+        notes=[
+            (
+                "Elastic drifts of the load cases as analysed. The limits are checked in Wind Drift "
+                "and Storey Drift (Seismic)."
+            )
+        ],
     )
 
 
@@ -527,48 +598,60 @@ def storey_drift_ratio(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
     "femServiceability.interStoreyDrift",
     "Inter-Storey Drift",
     part="fem",
-    fields=[text("caseFilter", "Case filter", "")],
+    fields=[text("caseFilter", "Case filter (blank = every case)", "")],
     requires_project=True,
 )
 def inter_storey_drift(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Report relative horizontal displacement δ_i - δ_{i-1} [mm] between consecutive floors."""
-    out_dir, model_path = require_results(ctx)
-    resp = story_results.view(out_dir, model_path)
-    filt = values["caseFilter"].strip().lower()
+    """The movement of each floor relative to the one below [mm]: the drift the analysis gives
+    for the storey times its height."""
     rows = []
-    for c in resp.get("cases", []):
-        if filt and filt not in str(c.get("label", "")).lower():
+    for case, lv in _drifting_storeys(ctx, values["caseFilter"]):
+        height = lv.get("height")
+        if not height:
             continue
-        levels = c.get("levels", [])
-        for i in range(1, len(levels)):
-            prev, curr = levels[i - 1], levels[i]
-            rel_x = float(curr.get("maxUxMm", 0.0)) - float(prev.get("maxUxMm", 0.0))
-            rel_y = float(curr.get("maxUyMm", 0.0)) - float(prev.get("maxUyMm", 0.0))
-            rows.append(
-                {
-                    "case": str(c.get("label", "")),
-                    "storey": str(curr.get("name", "")),
-                    "deltaXMm": rel_x,
-                    "deltaYMm": rel_y,
-                }
-            )
+        rows.append(
+            {
+                "case": case["label"],
+                "storey": lv["name"],
+                "heightM": height,
+                "deltaXMm": 1000 * height * lv["driftX"] if "driftX" in lv else None,
+                "deltaYMm": 1000 * height * lv["driftY"] if "driftY" in lv else None,
+            }
+        )
     if not rows:
-        raise FeatureInputError("No inter-storey drift results found in 08 FEM/model.results.")
+        raise FeatureInputError("The storeys of the last analysis have no heights.")
+
+    def size(row: dict[str, Any]) -> float:
+        return max(abs(row["deltaXMm"] or 0.0), abs(row["deltaYMm"] or 0.0))
+
+    top = max(rows, key=size)
     return result(
-        summary={"storeysEvaluated": len(rows)},
+        summary={
+            "storeysEvaluated": len({r["storey"] for r in rows}),
+            "cases": len({r["case"] for r in rows}),
+            "largestDriftMm": size(top),
+            "governingCase": top["case"],
+            "governingStorey": top["storey"],
+        },
         tables=[
             table(
                 "Relative inter-storey displacements",
                 [
                     ("case", "Case"),
                     ("storey", "Storey"),
+                    ("heightM", "Storey height", "m"),
                     ("deltaXMm", "ΔX", "mm"),
                     ("deltaYMm", "ΔY", "mm"),
                 ],
                 rows,
             )
         ],
-        notes=["Relative floor-to-floor drift Δ_i = u_i - u_{i-1}."],
+        notes=[
+            (
+                "For a response spectrum this is the peak of the drift itself, not the difference of "
+                "the floors' peak displacements."
+            )
+        ],
     )
 
 
@@ -603,32 +686,51 @@ def sway_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     "femServiceability.horizontalDisplacement",
     "Horizontal Displacement",
     part="fem",
-    fields=[],
+    fields=[text("caseFilter", "Case filter (blank = every case)", "")],
     requires_project=True,
 )
 def horizontal_displacement(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """List absolute lateral displacement Ux, Uy [mm] at every floor level."""
+    """The largest lateral displacement Ux, Uy [mm] of every floor in each load case."""
     out_dir, model_path = require_results(ctx)
-    resp = story_results.view(out_dir, model_path)
-    rows = []
-    for c in resp["cases"]:
-        for lv in c.get("levels", []):
-            rows.append(
-                {
-                    "case": str(c.get("label", "")),
-                    "level": str(lv.get("name", "")),
-                    "elevM": float(lv.get("z", 0.0)),
-                    "uxMm": float(lv.get("maxUxMm", 0.0)),
-                    "uyMm": float(lv.get("maxUyMm", 0.0)),
-                }
-            )
+    wanted = values["caseFilter"].strip().lower()
+    cases = story_results.view(out_dir, model_path)["cases"]
+    chosen = [c for c in cases if c["code"].lower() == wanted] or [
+        c for c in cases if wanted in c["label"].lower()
+    ]
+    rows = [
+        {
+            "case": c["label"],
+            "level": lv["name"],
+            "elevM": lv["z"],
+            "uxMm": lv.get("maxUxMm"),
+            "uyMm": lv.get("maxUyMm"),
+        }
+        for c in chosen
+        for lv in c["levels"]
+        if "maxUxMm" in lv or "maxUyMm" in lv
+    ]
     if not rows:
-        raise FeatureInputError("Run the analysis first.")
+        raise FeatureInputError(
+            f"The last analysis has no floor displacements for {values['caseFilter'].strip()}."
+            if wanted
+            else "The last analysis has no floor displacements."
+        )
+
+    def size(row: dict[str, Any]) -> float:
+        return max(abs(row["uxMm"] or 0.0), abs(row["uyMm"] or 0.0))
+
+    top = max(rows, key=size)
     return result(
-        summary={"rows": len(rows)},
+        summary={
+            "cases": len({r["case"] for r in rows}),
+            "largestMm": size(top),
+            "direction": "X" if abs(top["uxMm"] or 0.0) >= abs(top["uyMm"] or 0.0) else "Y",
+            "governingCase": top["case"],
+            "governingLevel": top["level"],
+        },
         tables=[
             table(
-                "Absolute floor lateral displacements",
+                "Floor lateral displacements",
                 [
                     ("case", "Case"),
                     ("level", "Level"),
@@ -639,7 +741,7 @@ def horizontal_displacement(ctx: FeatureContext, values: dict[str, Any]) -> dict
                 rows,
             )
         ],
-        notes=["Peak absolute floor translations from 08 FEM/model.results."],
+        notes=["The largest of the floor's points, for the load cases as analysed (no factors)."],
     )
 
 
@@ -707,46 +809,86 @@ def support_settlement(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
     "femServiceability.rotationCheck",
     "Rotation Check",
     part="fem",
-    fields=[number("limitRad", "Allowable bearing rotation limit", 0.005, unit="rad", min=0.0005)],
+    fields=[
+        number("limitRad", "Allowable rotation", 0.005, unit="rad", min=0.0005),
+        text("caseCode", "Case or combination (blank = all design combinations)", ""),
+        text("jointFilter", "Joint filter (blank = every joint)", ""),
+    ],
     requires_project=True,
 )
 def rotation_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Check support joint rotations Rx, Ry [rad] against bearing rotation capacity."""
-    out_dir, model_path = require_results(ctx)
-    idx = result_tables.table_index(out_dir, model_path)
-    target = next(
-        (
-            e
-            for e in idx.get("results", [])
-            if any(t["id"] == "displacements" for t in e.get("tables", []))
-        ),
-        None,
-    )
-    if target is None:
-        raise FeatureInputError(
-            "No nodal displacement/rotation tables found in 08 FEM/model.results."
-        )
-    tbl = result_tables.result_table(out_dir, model_path, target["key"], "displacements")
-    cols = [c["key"] for c in tbl.get("columns", [])]
-    rxi = cols.index("Rx") if "Rx" in cols else 4
-    ryi = cols.index("Ry") if "Ry" in cols else 5
-    lim = values["limitRad"]
-    rows = []
-    worst = 0.0
-    for r in tbl.get("rows", [])[:40]:
-        rot = max(abs(float(r[rxi])), abs(float(r[ryi])))
-        worst = max(worst, rot)
-        rows.append({"node": str(r[0]), "maxRotRad": rot, "ok": rot <= lim})
+    """The largest rotation of each joint about X and Y against the rotation allowed, for
+    bearings, facades or other parts that can turn only so far."""
+    wanted = values["jointFilter"].strip().lower()
+    limit = values["limitRad"]
+    worst: dict[str, dict[str, Any]] = {}
+    entries = chosen_results(ctx, "displacements", values["caseCode"])
+    for entry in entries:
+        for row in tr.read(ctx, entry, "displacements").rows:
+            joint = str(row["Point"])
+            # The diaphragm centres are points of the analysis, not joints of the frame.
+            if joint.endswith("(diaphragm)") or wanted not in joint.lower():
+                continue
+            for axis in ("Rx", "Ry"):
+                value = max(_entry_ends(row, axis), key=abs)
+                if joint not in worst or abs(value) > worst[joint]["maxRotRad"]:
+                    worst[joint] = {
+                        "node": joint,
+                        "axis": axis,
+                        "maxRotRad": abs(value),
+                        "maxRotMrad": 1000 * abs(value),
+                        "limitMrad": 1000 * limit,
+                        "utilisation": abs(value) / limit,
+                        "ok": abs(value) <= limit,
+                        "combination": tr.code(entry),
+                    }
+    exact = {j: r for j, r in worst.items() if j.lower() == wanted}
+    worst = exact or worst  # "Level 1" is not "Level 10"
+    if not worst:
+        raise FeatureInputError(f"No joint is called '{values['jointFilter'].strip()}'.")
+    rows = sorted(worst.values(), key=lambda r: -r["maxRotRad"])
+    top = rows[0]
     return result(
-        summary={"maxRotationRad": worst, "limitRad": lim, "passes": worst <= lim},
+        summary={
+            "maxRotationRad": top["maxRotRad"],
+            "limitRad": limit,
+            "governingJoint": top["node"],
+            "governingCase": top["combination"],
+            "failing": sum(not r["ok"] for r in rows),
+            "passes": all(r["ok"] for r in rows),
+        },
         tables=[
             table(
-                "Support/joint rotation check",
-                [("node", "Node"), ("maxRotRad", "Max |θ|", "rad"), ("ok", "OK")],
+                "Joint rotations",
+                [
+                    ("node", "Joint"),
+                    ("axis", "About"),
+                    ("maxRotMrad", "Largest rotation", "mrad"),
+                    ("limitMrad", "Allowed", "mrad"),
+                    ("utilisation", "Utilisation"),
+                    ("ok", "OK"),
+                    ("combination", "From"),
+                ],
                 rows,
             )
         ],
-        notes=["Compares maximum flexural nodal rotations against bearing rotation tolerance."],
+        notes=[
+            f"Read from: {tr.code(entries[0])}."
+            if len(entries) == 1
+            else f"The largest over {len(entries)} design combinations (factored loads). Enter a "
+            "service case to check service rotations.",
+            "The allowed rotation is the one entered here: take it from the bearing's data.",
+            *(
+                []
+                if values["caseCode"].strip() or any(e["group"] == "spectrum" for e in entries)
+                else [
+                    (
+                        "The analysis keeps no joint displacements of response spectrum combinations: "
+                        "they are not in this check."
+                    )
+                ]
+            ),
+        ],
     )
 
 
@@ -754,39 +896,76 @@ def rotation_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     "femServiceability.baseUplift",
     "Base Uplift",
     part="fem",
-    fields=[],
+    fields=[text("caseCode", "Case or combination (blank = all design combinations)", "")],
     requires_project=True,
 )
 def base_uplift(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Detect support nodes experiencing net vertical tension (uplift Rz < 0) in service/strength combinations."""
-    out_dir, model_path = require_results(ctx)
-    idx = result_tables.table_index(out_dir, model_path)
-    rx_cases = [
-        e
-        for e in idx.get("results", [])
-        if any(t["id"] == "reactions" for t in e.get("tables", []))
-    ]
-    if not rx_cases:
-        raise FeatureInputError("No support reaction tables found in 08 FEM/model.results.")
-    uplift_rows = []
-    for e in rx_cases[:10]:
-        tbl = result_tables.result_table(out_dir, model_path, e["key"], "reactions")
-        cols = [c["key"] for c in tbl.get("columns", [])]
-        fzi = cols.index("Fz") if "Fz" in cols else 3
-        for r in tbl.get("rows", []):
-            fz = float(r[fzi])
-            if fz < -0.5:
-                uplift_rows.append({"case": str(e["label"]), "support": str(r[0]), "fzKn": fz})
-    return result(
-        summary={"casesChecked": min(len(rx_cases), 10), "upliftDetections": len(uplift_rows)},
-        tables=[
-            table(
-                "Detected base support uplift (tension)",
-                [("case", "Case"), ("support", "Support"), ("fzKn", "Fz", "kN")],
-                uplift_rows[:40] or [{"case": "All checked", "support": "None", "fzKn": 0.0}],
+    """The least vertical reaction of every support over the design combinations, with both signs
+    of the response spectrum ones: below zero the support is pulled up."""
+    entries = chosen_results(ctx, "reactions", values["caseCode"])
+    supports: dict[str, dict[str, Any]] = {}
+    lifted = []
+    for entry in entries:
+        for row in tr.read(ctx, entry, "reactions").rows:
+            name = str(row["Support"])
+            if name == "Total":
+                continue
+            low, high = _entry_ends(row, "Fz")
+            record = supports.setdefault(
+                name, {"support": name, "fzKn": low, "case": tr.code(entry), "maxFzKn": high}
             )
+            if low < record["fzKn"]:
+                record.update(fzKn=low, case=tr.code(entry))
+            record["maxFzKn"] = max(record["maxFzKn"], high)
+            if low < -UPLIFT_TOLERANCE_KN:
+                lifted.append({"case": tr.code(entry), "support": name, "fzKn": low})
+    if not supports:
+        raise FeatureInputError("The last analysis has no supports.")
+    rows = sorted(supports.values(), key=lambda r: r["fzKn"])
+    for row in rows:
+        row["uplift"] = row["fzKn"] < -UPLIFT_TOLERANCE_KN
+    count = sum(r["uplift"] for r in rows)
+    lifted.sort(key=lambda r: r["fzKn"])
+    tables = [
+        table(
+            "Least vertical reaction per support",
+            [
+                ("support", "Support"),
+                ("fzKn", "Least Fz", "kN"),
+                ("case", "From"),
+                ("maxFzKn", "Largest Fz", "kN"),
+                ("uplift", "Uplift"),
+            ],
+            rows,
+        )
+    ]
+    if lifted:
+        tables.append(
+            table(
+                "Every uplift found",
+                [("support", "Support"), ("case", "Case"), ("fzKn", "Fz", "kN")],
+                lifted,
+            )
+        )
+    return result(
+        summary={
+            "casesChecked": len(entries),
+            "supports": len(rows),
+            "supportsWithUplift": count,
+            "upliftDetections": len(lifted),
+            "leastFzKn": rows[0]["fzKn"],
+            "governingSupport": rows[0]["support"],
+            "governingCase": rows[0]["case"],
+        },
+        tables=tables,
+        notes=[
+            "Fz up is positive: the ground pushes. A negative one needs a tie to the foundation.",
+            *([] if lifted else ["No support is pulled up in the results read."]),
+            *unread_combinations(ctx, values["caseCode"]),
         ],
-        notes=["Negative vertical reaction Fz indicates net uplift tension at the support."],
+        problems=[
+            *([f"{count} of {len(rows)} supports are pulled up."] if lifted else []),
+        ],
     )
 
 
@@ -896,21 +1075,28 @@ def service_combination(ctx: FeatureContext, values: dict[str, Any]) -> dict[str
     requires_project=False,
 )
 def long_term_factors(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Tabulate time-dependent sustained deflection factor ξ(t) across loading durations."""
-    curve = [(3.0, 1.0), (6.0, 1.2), (12.0, 1.4), (60.0, 2.0)]
-    m = values["months"]
-    xi = 1.0 if m <= 3 else (2.0 if m >= 60 else 1.0 + 1.0 * ((m - 3.0) / 57.0) ** 0.5)
-    rows = [{"months": mo, "xi": x} for mo, x in curve] + [{"months": m, "xi": xi}]
+    """The time factor ξ of the sustained deflection for the duration of the load, from the
+    code pack's table."""
+    months = values["months"]
+    with in_force(ctx.root):
+        curve = _deflection_limits().xi
+        first = min(curve)
+        if months < first:
+            raise FeatureInputError(f"The code pack gives ξ from {first:g} months.")
+        xi = deflection.xi_factor(months, curve)
+    rows = [{"months": m, "xi": x, "source": "Code pack"} for m, x in sorted(curve.items())]
+    if months not in curve:
+        rows.append({"months": months, "xi": xi, "source": "Between the points"})
     return result(
-        summary={"durationMonths": m, "xiFactor": xi},
+        summary={"durationMonths": months, "xiFactor": xi},
         tables=[
             table(
                 "Long-term deflection duration factor ξ",
-                [("months", "Duration", "months"), ("xi", "ξ")],
-                rows,
+                [("months", "Duration", "months"), ("xi", "ξ"), ("source", "From")],
+                sorted(rows, key=lambda r: r["months"]),
             )
         ],
-        notes=["Standard 5-year (60+ month) asymptotic factor ξ = 2.0."],
+        notes=["Linear between the points of the table; the last value holds beyond it."],
     )
 
 
@@ -1000,35 +1186,73 @@ def acceptance_review(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
     requires_project=True,
 )
 def serviceability_report(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Export formatted Markdown serviceability summary report from 08 FEM/model.results."""
+    """Export the lateral service checks with their limits, and the peak displacement and drift
+    of every load case, as a Markdown report."""
     out_dir, model_path = require_results(ctx)
-    resp = story_results.view(out_dir, model_path)
-    lines = [
-        "# FEM Serviceability Verification Report",
-        "",
-        "| Case | Peak Ux [mm] | Peak Uy [mm] | Peak Drift |",
-        "|---|---|---|---|",
+    response = story_results.view(out_dir, model_path)
+    try:
+        checks, notes = story_results.wind_service(response)
+    except FeatureInputError as error:
+        checks, notes = [], [f"No service check in this report. {error}"]
+
+    def peak(case: dict[str, Any], *keys: str) -> float | None:
+        found = [abs(lv[k]) for lv in case["levels"] for k in keys if k in lv]
+        return max(found, default=None)
+
+    def shown(value: float | None, form: str) -> str:
+        return "-" if value is None else format(value, form)
+
+    rows = [
+        {
+            "case": c["label"],
+            "uxMm": peak(c, "maxUxMm"),
+            "uyMm": peak(c, "maxUyMm"),
+            "drift": peak(c, "driftX", "driftY"),
+        }
+        for c in response["cases"]
     ]
-    rows = []
-    for c in resp.get("cases", []):
-        lvs = c.get("levels", [])
-        ux = max((abs(float(lv.get("maxUxMm", 0.0))) for lv in lvs), default=0.0)
-        uy = max((abs(float(lv.get("maxUyMm", 0.0))) for lv in lvs), default=0.0)
-        dr = max(
-            (
-                max(abs(float(lv.get("driftX", 0.0))), abs(float(lv.get("driftY", 0.0))))
-                for lv in lvs
+    lines = ["# Serviceability Report", "", "## Lateral service checks", ""]
+    if checks:
+        lines += [
+            "| Check | Service combination | Direction | Storey | Ratio | Limit | Utilisation | OK |",
+            "|---|---|---|---|---|---|---|---|",
+            *(
+                f"| {r['check']} | {r['combination']} | {r['direction']} | {r['storey']} "
+                f"| {shown(r['demand'], '.5f')} | {shown(r['limit'], '.5f')} "
+                f"| {shown(r['utilisation'], '.3f')} "
+                f"| {'-' if r['ok'] is None else 'OK' if r['ok'] else 'Fail'} |"
+                for r in checks
             ),
-            default=0.0,
-        )
-        rows.append({"case": str(c.get("label", "")), "uxMm": ux, "uyMm": uy, "drift": dr})
-        lines.append(f"| {c.get('label')} | {ux:.2f} | {uy:.2f} | {dr:.5f} |")
+            "",
+        ]
+    lines += [
+        *notes,
+        "",
+        "## Peak displacements and drifts per load case (no factors)",
+        "",
+        "| Case | Peak Ux [mm] | Peak Uy [mm] | Peak drift |",
+        "|---|---|---|---|",
+        *(
+            f"| {r['case']} | {shown(r['uxMm'], '.2f')} | {shown(r['uyMm'], '.2f')} "
+            f"| {shown(r['drift'], '.5f')} |"
+            for r in rows
+        ),
+    ]
     path = export_fem_file(ctx, "serviceability-report.md", "\n".join(lines) + "\n")
+    summary: dict[str, Any] = {"casesReported": len(rows), "checks": len(checks)}
+    if checks:
+        summary["failing"] = sum(r["ok"] is False for r in checks)
+        summary["maxUtilisation"] = story_results.worst(checks)["utilisation"]
     return result(
-        summary={"casesReported": len(rows), "reportPath": str(path)},
+        summary={**summary, "reportPath": str(path)},
         tables=[
+            *(
+                [table("Lateral service checks", story_results.WIND_SERVICE_COLUMNS, checks)]
+                if checks
+                else []
+            ),
             table(
-                "Serviceability summary",
+                "Peak values per load case",
                 [
                     ("case", "Case"),
                     ("uxMm", "Peak Ux", "mm"),
@@ -1036,7 +1260,7 @@ def serviceability_report(ctx: FeatureContext, values: dict[str, Any]) -> dict[s
                     ("drift", "Peak Drift"),
                 ],
                 rows,
-            )
+            ),
         ],
-        notes=[f"Report written to {path}"],
+        notes=[*notes, f"Report written to {path}"],
     )

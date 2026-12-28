@@ -19,7 +19,7 @@ from saengine.features.fem_common import (
     format_json,
     load_settings,
     require_cfd_results,
-    site_params,
+    wind_site,
 )
 from saengine.fem.cfd_wind import loads as cfd_loads
 from saengine.fem.cfd_wind import post as cfd_post
@@ -269,7 +269,7 @@ def force_coefficients(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
 def peak_pressures(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Scale mean CFD Cp values by velocity pressure q(z) and gust factor for cladding checks."""
     cfd = require_cfd_results(ctx)
-    _, _, wind_ms, _, imp, exp = site_params(load_settings(ctx))
+    wind_ms, imp, exp = wind_site(load_settings(ctx))
     d0 = _first_direction(cfd)
     rows = []
     for lv in d0.get("levels") or []:
@@ -309,7 +309,7 @@ def peak_pressures(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
 def export_pressures(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Export CFD design wind pressures to 08 FEM/exports for external structural mapping."""
     cfd = require_cfd_results(ctx)
-    _, _, wind_ms, _, imp, exp = site_params(load_settings(ctx))
+    wind_ms, imp, exp = wind_site(load_settings(ctx))
     q_ref = cfd_loads.design_pressure(20.0, wind_ms, exp, imp)
     payload = [cfd_post.design_levels(d, q_ref) for d in cfd.get("directions") or []]
     path = export_fem_file(
@@ -341,7 +341,7 @@ def export_pressures(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
 def wind_load_map(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Assign governing CFD wind directions into structural X/Y load cases."""
     cfd = require_cfd_results(ctx)
-    _, _, wind_ms, _, imp, exp = site_params(load_settings(ctx))
+    wind_ms, imp, exp = wind_site(load_settings(ctx))
     q_ref = cfd_loads.design_pressure(20.0, wind_ms, exp, imp)
     assigned = cfd_loads.assign_cases(
         cfd.get("directions") or [], q_ref, len(cfd.get("directions") or [])
@@ -572,7 +572,7 @@ def mean_pressure(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     cfd = require_cfd_results(ctx)
     cps = _all_cp_values(cfd)
     mean_cp = sum(cps) / max(1, len(cps))
-    _, _, wind_ms, _, imp, exp = site_params(load_settings(ctx))
+    wind_ms, imp, exp = wind_site(load_settings(ctx))
     q_ref = cfd_loads.design_pressure(20.0, wind_ms, exp, imp)
     rows = [{"meanCp": mean_cp, "qRefKpa": q_ref, "meanPressureKpa": mean_cp * q_ref}]
     return result(
@@ -706,7 +706,7 @@ def time_series(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Compute base shear and overturning moment across building levels for the selected azimuth."""
     cfd = require_cfd_results(ctx)
     d = _pick_direction(cfd, values["directionDeg"])
-    _, _, wind_ms, _, imp, exp = site_params(load_settings(ctx))
+    wind_ms, imp, exp = wind_site(load_settings(ctx))
     q_ref = cfd_loads.design_pressure(20.0, wind_ms, exp, imp)
     forces = cfd_post.base_forces(d, q_ref, cfd.get("base", [0.0, 0.0, 0.0]))
     rows = [{"component": k, "value": v} for k, v in forces.items() if isinstance(v, (int, float))]

@@ -20,7 +20,7 @@ from saengine.features.fem_common import (
     format_json,
     load_settings,
     parse_numbers,
-    site_params,
+    wind_site,
 )
 from saengine.fem import loads
 from saengine.fem.cfd_wind import loads as cfd_loads
@@ -169,7 +169,7 @@ def return_periods(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
 )
 def apply_to_facades(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Compute elevation-dependent external velocity pressure qz for structural facade zones."""
-    _, _, wind_ms, _, imp, _ = site_params(load_settings(ctx))
+    wind_ms, imp, _ = wind_site(load_settings(ctx))
     rows = []
     for z in [5.0, 10.0, 15.0, 20.0, values["heightM"]]:
         qz = cfd_loads.design_pressure(z, wind_ms, values["exposure"], imp)
@@ -199,7 +199,7 @@ def apply_to_facades(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
 )
 def load_generation(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Generate story-level net wind pressures from active project wind climate parameters."""
-    _, _, wind_ms, _, imp, exp = site_params(load_settings(ctx))
+    wind_ms, imp, exp = wind_site(load_settings(ctx))
     n_st = max(2, round(values["heightM"] / 3.5))
     dz = values["heightM"] / n_st
     rows = []
@@ -804,7 +804,7 @@ def service_wind(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
 def climate_report(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Summarize project site wind speed, exposure, roughness z0, and CFD direction schedule."""
     settings = load_settings(ctx)
-    _, _, wind_ms, _, imp, exp = site_params(settings)
+    wind_ms, imp, exp = wind_site(settings)
     z0, z0_src = cfd_service.roughness(settings)
     angles, dir_src = cfd_service.directions(settings)
     rows = [
@@ -837,7 +837,7 @@ def climate_report(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
 def wind_data_export(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Export project site wind climate parameters and return-period table to 08 FEM/exports."""
     settings = load_settings(ctx)
-    _, _, wind_ms, _, imp, exp = site_params(settings)
+    wind_ms, imp, exp = wind_site(settings)
     z0, src = cfd_service.roughness(settings)
     angles, _ = cfd_service.directions(settings)
     payload = {
@@ -878,7 +878,7 @@ def wind_data_export(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
 def site_summary(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Summarize site wind velocity pressure qz at building roof height from project settings."""
     settings = load_settings(ctx)
-    _, _, wind_ms, _, imp, exp = site_params(settings)
+    wind_ms, imp, exp = wind_site(settings)
     qz = loads.velocity_pressure(values["roofHeightM"], wind_ms, str(exp), float(imp))
     rows = [
         {
@@ -949,7 +949,7 @@ def sector_table(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Tabulate directional azimuth sector boundaries, midpoints, and baseline dynamic pressures."""
     n = round(values["nSectors"])
     step = 360.0 / n
-    _, _, wind_ms, _, imp, exp = site_params(load_settings(ctx))
+    wind_ms, imp, exp = wind_site(load_settings(ctx))
     q_ref = cfd_loads.design_pressure(20.0, wind_ms, exp, imp)
     rows = [
         {

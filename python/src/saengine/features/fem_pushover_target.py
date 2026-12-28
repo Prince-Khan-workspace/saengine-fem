@@ -17,22 +17,39 @@ from saengine.features import (
     table,
     text,
 )
-from saengine.features.fem_common import (
-    export_fem_file,
-    load_settings,
-    parse_pairs,
-    require_results,
+from saengine.features.fem_capacity import (
+    CASE,
+    CASES,
+    CURVE,
+    MECHANISM_COLUMNS,
+    STEP,
+    TARGET_COLUMNS,
+    check_summary,
+    curve_input,
+    damping_factor,
+    markdown,
+    member_checks,
+    need_target,
+    passes,
+    pushover_run,
+    pushover_runs,
+    site_settings,
+    storey_drifts,
+    storey_mechanism_rows,
+    target_rows,
+    warnings,
+    worst_storey,
 )
-from saengine.fem import acceptance, pushover_target
+from saengine.features.fem_common import export_fem_file, format_json
+from saengine.fem import pushover_target
 from saengine.report.clauses import in_force
 
-
-def _require_pushover(ctx: FeatureContext) -> list[dict[str, Any]]:
-    out_dir, model_path = require_results(ctx)
-    runs = acceptance.pushover_results(out_dir, model_path)
-    if not runs:
-        raise FeatureInputError("No pushover results found in 08 FEM/model.results.")
-    return runs
+METHOD_NAMES = {
+    "coefficient": "Displacement coefficients",
+    "displacementCoefficient": "Displacement coefficients",
+    "equivalentLinearization": "Equivalent linearization (capacity spectrum)",
+    "n2": "Equivalent system with one degree of freedom",
+}
 
 
 @feature(
@@ -53,20 +70,38 @@ def _require_pushover(ctx: FeatureContext) -> list[dict[str, Any]]:
     requires_project=False,
 )
 def method_select(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Select the target displacement estimation procedure and inspect code pack rules."""
+    """Compare a target displacement method with the one the code pack in force uses."""
     with in_force(ctx.root):
         tbl = pushover_target.table()
-    rows = [{"selectedMethod": values["method"], "packTableLoaded": tbl is not None}]
+    used = tbl.targetDisplacement.method if tbl is not None else None
+    same = used is not None and ("inear" in used) == (values["method"] == "equivalentLinear")
+    rows = [
+        {
+            "selectedMethod": values["method"],
+            "packMethod": METHOD_NAMES.get(used, used) if used else "none",
+            "same": same,
+        }
+    ]
     return result(
-        summary={"method": values["method"], "packTableLoaded": tbl is not None},
+        summary={
+            "method": values["method"],
+            "packMethod": rows[0]["packMethod"],
+            "packTableLoaded": tbl is not None,
+        },
         tables=[
             table(
-                "Target displacement procedure",
-                [("selectedMethod", "Method"), ("packTableLoaded", "Pack Rules")],
+                "Target displacement method",
+                [
+                    ("selectedMethod", "Chosen here"),
+                    ("packMethod", "Used by the code pack"),
+                    ("same", "Same"),
+                ],
                 rows,
             )
         ],
-        notes=["Reads pushover target displacement rules from active code pack."],
+        notes=[
+            "The engine always uses the method of the code pack; the choice here is not stored."
+        ],
     )
 
 
@@ -75,19 +110,40 @@ def method_select(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     "Effective Mass",
     part="fem",
     fields=[
-        number("totalWeightKn", "Total seismic weight W", 8000.0, unit="kN", min=10.0),
-        number("modalShare", "First-mode effective mass share", 0.80, min=0.2, max=1.0),
+        number(
+            "totalWeightKn",
+            "Total seismic weight W (0 = of the run)",
+            0.0,
+            unit="kN",
+            min=0.0,
+        ),
+        number(
+            "modalShare",
+            "First-mode effective mass share (0 = of the run)",
+            0.0,
+            min=0.0,
+            max=1.0,
+        ),
+        CASE,
     ],
     requires_project=False,
 )
 def effective_mass(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Compute effective first-mode seismic weight W* and mass M* for SDOF conversion."""
-    w_star = values["totalWeightKn"] * values["modalShare"]
+    total, share = values["totalWeightKn"], values["modalShare"]
+    source = "The weight and share entered."
+    if total <= 0 or share <= 0:
+        run = pushover_run(ctx, values)
+        w, phi = np.asarray(run.first["weights"]), np.asarray(run.first["shape"])
+        total = total or float(w.sum()) / 1e3
+        share = share or float(np.sum(w * phi) ** 2 / np.sum(w * phi**2) / w.sum())
+        source = f"{run.label}: masses and shape of the first increment."
+    w_star = total * share
     m_star_t = w_star / 9.80665
     rows = [
         {
-            "totalWeightKn": values["totalWeightKn"],
-            "modalShare": values["modalShare"],
+            "totalWeightKn": total,
+            "modalShare": share,
             "effectiveWeightKn": w_star,
             "effectiveMassTonnes": m_star_t,
         }
@@ -106,10 +162,21 @@ def effective_mass(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
                 rows,
             )
         ],
-        notes=[
-            "Used to normalize pushover base shear into SDOF spectral acceleration Sa = V / W*."
-        ],
+        notes=[source, "W* turns the base shear into a spectral acceleration, Sa = V / W*."],
     )
+
+
+_TARGET_UNITS = {
+    "target": ("Target displacement δt", 1e3, "mm"),
+    "Vy": ("Effective yield shear Vy", 1e-3, "kN"),
+    "dy": ("Yield displacement Δy", 1e3, "mm"),
+    "Ke": ("Effective stiffness Ke", 1e-3, "kN/m"),
+    "Vt": ("Shear at the target Vt", 1e-3, "kN"),
+    "Te": ("Effective period Te", 1.0, "s"),
+    "Sa": ("Spectral acceleration Sa(Te)", 1.0, "g"),
+    "mu": ("Ductility or strength ratio μ", 1.0, ""),
+    "beta": ("Effective damping", 1.0, "%"),
+}
 
 
 @feature(
@@ -156,61 +223,90 @@ def mode_shape(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     "Compute Target",
     part="fem",
     fields=[
-        text(
-            "curvePairs",
-            "Capacity curve (disp_mm, shear_kN)",
-            "0,0; 15,320; 35,540; 70,600; 130,580",
-        ),
-        number("t1S", "Fundamental period T1", 0.70, unit="s", min=0.05),
-        number("c0", "Modification factor C0", 1.28, min=0.8, max=1.8),
-        number("weightKn", "Building seismic weight W", 6500.0, unit="kN", min=10.0),
+        CURVE,
+        number("t1S", "Fundamental period T1 (0 = of the run)", 0.0, unit="s", min=0.0),
+        number("c0", "Modification factor C0 (0 = of the run)", 0.0, min=0.0, max=1.8),
+        number("weightKn", "Building seismic weight W (0 = of the run)", 0.0, unit="kN", min=0.0),
+        CASE,
     ],
     requires_project=False,
 )
 def compute_target(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compute target roof displacement δt iteratively using the Displacement Coefficient Method."""
-    pts = parse_pairs(values["curvePairs"], "Capacity curve")
-    d = np.array([p[0] / 1000.0 for p in pts], dtype=float)
-    v = np.array([p[1] * 1000.0 for p in pts], dtype=float)
-    settings = load_settings(ctx)
+    """Compute the target roof displacement of a capacity curve by the code pack's method."""
+    d, v, run = curve_input(ctx, values)
+    t1, c0, weight = values["t1S"], values["c0"], values["weightKn"] * 1e3
+    if min(t1, c0, weight) <= 0:
+        run = run or pushover_run(ctx, values)
+        t1, c0 = t1 or run.first["T1"], c0 or run.first["C0"]
+        weight = weight or run.first["W"]
+    settings = site_settings(ctx)
     with in_force(ctx.root):
         rule = pushover_target.table()
         if rule is None:
-            raise FeatureInputError("Active code pack does not define pushover target rules.")
+            raise FeatureInputError("The code pack in force has no rules for a pushover target.")
         td = rule.targetDisplacement
-        sa, corners = pushover_target.spectrum_of(settings, td)
-        method = pushover_target.METHODS.get(td.method, pushover_target.coefficient)
-        res = method(
-            d,
-            v,
-            t1=values["t1S"],
-            c0=values["c0"],
-            weight=values["weightKn"] * 1000.0,
-            spectrum=sa,
-            corners=corners,
-            rule=td,
-            site_class=settings.site.siteClass,
-        )
-    dt_mm = float(res.get("target", 0.0)) * 1000.0
+        method = pushover_target.METHODS.get(td.method)
+        if method is None:
+            raise FeatureInputError(f"The method '{td.method}' of the code pack is not known.")
+        try:
+            sa, corners = pushover_target.spectrum_of(settings, td)
+            res = method(
+                d / 1e3,
+                v * 1e3,
+                t1=t1,
+                c0=c0,
+                weight=weight,
+                spectrum=sa,
+                corners=corners,
+                rule=td,
+                site_class=settings.site.siteClass,
+                # Some methods need the masses and the shape, not only T1, C0 and W.
+                first=run.first if run else None,
+            )
+        except (ValueError, KeyError) as error:
+            raise FeatureInputError(f"No target displacement: {error}.") from error
     rows = [
-        {"metric": k, "value": v_val}
-        for k, v_val in res.items()
-        if isinstance(v_val, (int, float, bool, str))
+        {"metric": "Period T1", "value": t1, "unit": "s"},
+        {"metric": "C0", "value": c0, "unit": ""},
+        {"metric": "Seismic weight W", "value": weight / 1e3, "unit": "kN"},
     ]
+    for key, (name, factor, unit) in _TARGET_UNITS.items():
+        if res.get(key) is not None:
+            rows.append({"metric": name, "value": factor * res[key], "unit": unit})
+    for key in ("C1", "C2", "Rd", "B", "M"):
+        if res.get(key) is not None:
+            rows.append({"metric": key, "value": res[key], "unit": ""})
+    target = 1e3 * float(res["target"])
+    notes = [
+        f"{run.label}." if run else "The curve and values entered.",
+        f"Method of the code pack in force: {METHOD_NAMES.get(td.method, td.method)}.",
+    ]
+    if run is None and td.method in ("n2", "equivalentLinearization"):
+        notes.append(
+            "The mode shape of the entered values is not known, so the effective mass is a rough "
+            "one. The pushover of the project gives the exact one."
+        )
+    problems = []
+    if target > d[-1]:
+        problems.append(
+            f"The target lies beyond the end of the curve ({d[-1]:.1f} mm): the structure may not "
+            "reach it."
+        )
     return result(
         summary={
-            "targetDispMm": dt_mm,
-            "effectivePeriodS": float(res.get("Te", values["t1S"])),
-            "vyKn": float(res.get("Vy", 0.0)) / 1000.0,
+            "targetDispMm": target,
+            "effectivePeriodS": float(res["Te"]),
+            "vyKn": float(res["Vy"]) / 1e3,
         },
         tables=[
             table(
-                "Target displacement coefficient solution",
-                [("metric", "Parameter"), ("value", "Value")],
+                "Target displacement",
+                [("metric", "Quantity"), ("value", "Value"), ("unit", "Unit")],
                 rows,
             )
         ],
-        notes=["Solved iteratively via saengine.fem.pushover_target.coefficient."],
+        notes=notes,
+        problems=problems,
     )
 
 
@@ -255,30 +351,28 @@ def drift_limit(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     "femPushoverTarget.storyDrift",
     "Story Drift",
     part="fem",
-    fields=[],
+    fields=[CASE, STEP],
     requires_project=True,
 )
 def story_drift(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Report inter-storey drift ratios at target displacement from pushover results."""
-    runs = _require_pushover(ctx)
-    first = runs[0]
-    drifts = first.get("storeyDrifts") or []
-    rows = [
-        {"storey": str(d.get("storey", f"Level {i + 1}")), "drift": float(d.get("drift", 0.0))}
-        for i, d in enumerate(drifts)
-    ]
-    if not rows:
-        rows = [{"storey": "Roof average", "drift": float(first.get("maxDispMm") or 0.0) / 12000.0}]
+    """The drift of every storey at the target displacement of a pushover."""
+    run = pushover_run(ctx, values)
+    step = run.step_of(values["step"])
+    rows = storey_drifts(run, step)
+    worst = worst_storey(rows)
     return result(
-        summary={"storeys": len(rows), "peakDrift": max(r["drift"] for r in rows)},
+        summary={
+            "case": run.label,
+            "at": run.where(step),
+            "storeys": len(rows),
+            "peakDriftPct": worst["driftPct"],
+            "worstStorey": worst["storey"],
+        },
         tables=[
-            table(
-                "Pushover storey drifts at target step",
-                [("storey", "Storey"), ("drift", "Drift Ratio")],
-                rows,
-            )
+            table(f"Storey drifts at {run.where(step)}, {run.label}", MECHANISM_COLUMNS[:5], rows)
         ],
-        notes=["Extracted from PushoverResults in 08 FEM/model.results."],
+        notes=["Along the push, measured from the state under gravity."],
+        problems=run.warnings,
     )
 
 
@@ -349,37 +443,54 @@ def drift_profile(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     "femPushoverTarget.targetPlot",
     "Target Plot",
     part="fem",
-    fields=[number("targetDispMm", "Target displacement", 140.0, unit="mm", min=1.0)],
+    fields=[
+        number("targetDispMm", "Target displacement (0 = computed)", 0.0, unit="mm", min=0.0),
+        CASES,
+    ],
     requires_project=True,
 )
 def target_plot(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Overlay target displacement marker on the analyzed pushover capacity curve."""
-    runs = _require_pushover(ctx)
-    first = runs[0]
-    disp = np.asarray(first.get("displacement") or [0.0], dtype=float)
-    shear = np.asarray(first.get("shear") or [0.0], dtype=float)
-    v_at_target = float(np.interp(values["targetDispMm"] / 1000.0, disp, shear)) / 1000.0
-    rows = [
-        {
-            "targetDispMm": values["targetDispMm"],
-            "shearAtTargetKn": v_at_target,
-            "maxCurveDispMm": float(disp[-1]) * 1000.0,
-        }
-    ]
+    """The base shear at the target displacement on every capacity curve."""
+    runs = pushover_runs(ctx, values["case"])
+    rows = []
+    for run in runs:
+        target = values["targetDispMm"] or need_target(run)
+        inside = target <= run.disp[-1]
+        rows.append(
+            {
+                "case": run.code,
+                "targetDispMm": target,
+                "shearAtTargetKn": float(np.interp(target, run.disp, run.shear))
+                if inside
+                else None,
+                "maxCurveDispMm": float(run.disp[-1]),
+                "shearAtEndKn": float(run.shear[-1]),
+                "reached": bool(inside),
+            }
+        )
     return result(
-        summary={"targetDispMm": values["targetDispMm"], "baseShearAtTargetKn": v_at_target},
+        summary={
+            "case": rows[0]["case"],
+            "targetDispMm": rows[0]["targetDispMm"],
+            "baseShearAtTargetKn": rows[0]["shearAtTargetKn"],
+            "reached": all(r["reached"] for r in rows),
+        },
         tables=[
             table(
-                "Target displacement intersection",
+                "Target displacement on the curves",
                 [
+                    ("case", "Case"),
                     ("targetDispMm", "δt", "mm"),
                     ("shearAtTargetKn", "V(δt)", "kN"),
-                    ("maxCurveDispMm", "Δ_max", "mm"),
+                    ("maxCurveDispMm", "Curve ends at", "mm"),
+                    ("shearAtEndKn", "V there", "kN"),
+                    ("reached", "δt reached"),
                 ],
                 rows,
             )
         ],
-        notes=["Interpolated directly from the solved pushover capacity curve."],
+        notes=["Capacity Plot draws the curve with its target."],
+        problems=warnings(runs),
     )
 
 
@@ -437,7 +548,7 @@ def sensitivity_study(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
     requires_project=False,
 )
 def manual_override(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Record a manual target displacement override for comparative performance checks."""
+    """Write down another target displacement and its reason, to compare by hand."""
     rows = [
         {"overrideTargetMm": values["manualTargetMm"], "justification": values["justification"]}
     ]
@@ -450,7 +561,12 @@ def manual_override(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
                 rows,
             )
         ],
-        notes=["Override applies only to sensitivity and comparative performance checks."],
+        notes=[
+            (
+                "Not stored, and the checks keep the computed target. Enter this value in Target Plot "
+                "or Accept Target to compare it with the pushovers."
+            )
+        ],
     )
 
 
@@ -458,53 +574,61 @@ def manual_override(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     "femPushoverTarget.acceptTarget",
     "Accept Target",
     part="fem",
-    fields=[number("targetDispMm", "Accepted target displacement", 135.0, unit="mm", min=1.0)],
+    fields=[
+        number(
+            "targetDispMm",
+            "Accepted target displacement (0 = computed)",
+            0.0,
+            unit="mm",
+            min=0.0,
+        )
+    ],
     requires_project=True,
 )
 def accept_target(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Validate accepted target displacement against achieved pushover curve displacement and commit."""
-    import json
-
-    runs = _require_pushover(ctx)
-    target_mm = float(values["targetDispMm"])
-    min_achieved = min(float(r.get("maxDispMm") or 0.0) for r in runs)
-    ratio = target_mm / min_achieved if min_achieved > 0 else float("inf")
-    feasible = min_achieved >= target_mm - 1e-6
-    payload = {
-        "acceptedTargetMm": round(target_mm, 3),
-        "minAchievedPushoverMm": round(min_achieved, 3),
-        "demandToCapacityDispRatio": round(ratio, 3) if math.isfinite(ratio) else None,
-        "reachedInPushover": feasible,
-    }
-    path = export_fem_file(ctx, "target-displacement.json", json.dumps(payload, indent=2) + "\n")
-    rows = [
-        {
-            "acceptedTargetMm": target_mm,
-            "achievedMm": min_achieved,
-            "ratio": round(ratio, 3) if math.isfinite(ratio) else 0.0,
-            "ok": feasible,
-        }
-    ]
+    """Check that every pushover went as far as the accepted target, and write it to a file."""
+    runs = pushover_runs(ctx)
+    rows = []
+    for run in runs:
+        target = values["targetDispMm"] or need_target(run)
+        achieved = float(run.disp[-1])
+        rows.append(
+            {
+                "case": run.code,
+                "acceptedTargetMm": target,
+                "computedMm": run.target_mm,
+                "achievedMm": achieved,
+                "ratio": target / achieved,
+                "ok": achieved >= target - 1e-6,
+            }
+        )
+    worst = max(rows, key=lambda r: r["ratio"])
+    feasible = all(r["ok"] for r in rows)
+    path = export_fem_file(ctx, "target-displacement.json", format_json({"cases": rows}))
     return result(
         summary={
-            "acceptedTargetMm": target_mm,
-            "minAchievedMm": min_achieved,
+            "case": worst["case"],
+            "acceptedTargetMm": worst["acceptedTargetMm"],
+            "achievedMm": worst["achievedMm"],
             "reachedInPushover": feasible,
             "committedPath": str(path),
         },
         tables=[
             table(
-                "Target displacement verification",
+                "Target displacement against the pushovers",
                 [
-                    ("acceptedTargetMm", "Target δt", "mm"),
-                    ("achievedMm", "Achieved Δ", "mm"),
-                    ("ratio", "δt / Δ"),
+                    ("case", "Case"),
+                    ("acceptedTargetMm", "Accepted δt", "mm"),
+                    ("computedMm", "Computed δt", "mm"),
+                    ("achievedMm", "Pushed to", "mm"),
+                    ("ratio", "δt / pushed to"),
                     ("ok", "Reached"),
                 ],
                 rows,
             )
         ],
-        notes=[f"Verified target against {len(runs)} pushover run(s) and committed to {path}."],
+        notes=[f"Written to {path}. The checks keep the computed target."],
+        problems=warnings(runs),
     )
 
 
@@ -518,15 +642,8 @@ def accept_target(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     requires_project=False,
 )
 def damping_reduction(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compute damping reduction factor B(β_eff) via saengine.fem.pushover_target."""
-    with in_force(ctx.root):
-        rule = pushover_target.table()
-        lin = getattr(getattr(rule, "targetDisplacement", None), "linearization", None)
-        b = (
-            pushover_target.damping_reduction(values["effectiveDamping"] * 100.0, lin)
-            if lin is not None
-            else (4.0 / (5.6 - math.log(values["effectiveDamping"] * 100.0)))
-        )
+    """The factor B(β_eff) that divides the spectrum for damping above the inherent damping."""
+    b, note = damping_factor(ctx, values["effectiveDamping"])
     rows = [{"betaEff": values["effectiveDamping"], "reductionB": b, "spectralScale": 1.0 / b}]
     return result(
         summary={"betaEff": values["effectiveDamping"], "dampingReductionB": b},
@@ -537,7 +654,7 @@ def damping_reduction(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
                 rows,
             )
         ],
-        notes=["Evaluated via saengine.fem.pushover_target.damping_reduction."],
+        notes=[note],
     )
 
 
@@ -597,30 +714,50 @@ def limit_states(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     "femPushoverTarget.hingeStatus",
     "Hinge Status",
     part="fem",
-    fields=[],
+    fields=[CASES],
     requires_project=True,
 )
 def hinge_status(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate plastic hinge states at the computed target displacement step."""
-    runs = _require_pushover(ctx)
-    rows = [
-        {
-            "case": str(r.get("name", "")),
-            "steps": int(r.get("steps") or 0),
-            "maxDispMm": float(r.get("maxDispMm") or 0.0),
-        }
-        for r in runs
-    ]
+    """How many members are in each state at the target displacement of every pushover."""
+    runs = pushover_runs(ctx, values["case"])
+    rows, every = [], []
+    for run in runs:
+        checks = member_checks(ctx, run, run.judged)
+        every += checks
+        counts: dict[str, int] = {}
+        for r in checks:
+            counts[r["state"]] = counts.get(r["state"], 0) + 1
+        rows += [
+            {
+                "case": run.code,
+                "at": run.where(run.judged),
+                "dispMm": float(run.disp[run.judged]),
+                "state": state,
+                "count": count,
+            }
+            for state, count in counts.items()
+        ]
     return result(
-        summary={"casesEvaluated": len(rows)},
+        summary={
+            "casesEvaluated": len(runs),
+            **check_summary(every),
+            "passes": passes(runs, every),
+        },
         tables=[
             table(
-                "Hinge status at target displacement",
-                [("case", "Case"), ("steps", "Steps"), ("maxDispMm", "Max Δ", "mm")],
+                "Member states at the target displacement",
+                [
+                    ("case", "Case"),
+                    ("at", "At"),
+                    ("dispMm", "Roof Δ", "mm"),
+                    ("state", "State"),
+                    ("count", "Members"),
+                ],
                 rows,
             )
         ],
-        notes=["Evaluated from PushoverResults in 08 FEM/model.results."],
+        notes=["States by the limits of the code pack in force; Hinge States lists the members."],
+        problems=warnings(runs),
     )
 
 
@@ -631,45 +768,46 @@ def hinge_status(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     fields=[
         number("concreteStrain", "Concrete compressive strain at δt", 0.004, min=0.0),
         number("steelStrain", "Steel tensile strain at δt", 0.025, min=0.0),
+        number("concreteLimit", "Concrete strain limit", 0.012, min=0.001),
+        number("steelLimit", "Steel strain limit", 0.050, min=0.001),
     ],
     requires_project=False,
 )
 def strain_limits(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Check concrete and reinforcing steel material strain demands at target displacement."""
-    c_lim, s_lim = 0.012, 0.050
+    """Check concrete and reinforcing steel strains against limits you enter."""
     rows = [
         {
-            "material": "Confined Concrete",
-            "demand": values["concreteStrain"],
-            "limit": c_lim,
-            "ok": values["concreteStrain"] <= c_lim,
-        },
-        {
-            "material": "Reinforcing Steel",
-            "demand": values["steelStrain"],
-            "limit": s_lim,
-            "ok": values["steelStrain"] <= s_lim,
-        },
+            "material": name,
+            "demand": 1e3 * demand,
+            "limit": 1e3 * limit,
+            "ratio": demand / limit,
+            "ok": demand <= limit,
+        }
+        for name, demand, limit in (
+            ("Confined concrete", values["concreteStrain"], values["concreteLimit"]),
+            ("Reinforcing steel", values["steelStrain"], values["steelLimit"]),
+        )
     ]
     return result(
-        summary={
-            "concreteOk": values["concreteStrain"] <= c_lim,
-            "steelOk": values["steelStrain"] <= s_lim,
-        },
+        summary={"concreteOk": rows[0]["ok"], "steelOk": rows[1]["ok"]},
         tables=[
             table(
-                "Material strain checks at target displacement",
+                "Material strains",
                 [
                     ("material", "Material"),
-                    ("demand", "ε_demand"),
-                    ("limit", "ε_limit"),
+                    ("demand", "Strain", "‰"),
+                    ("limit", "Limit", "‰"),
+                    ("ratio", "Demand/limit"),
                     ("ok", "OK"),
                 ],
                 rows,
             )
         ],
         notes=[
-            "Evaluates fiber strain demands against confined concrete and rebar ductility bounds."
+            (
+                "Strains and limits are entered here. Check Members compares the strains of the "
+                "pushover with the limits of the code pack."
+            )
         ],
     )
 
@@ -682,42 +820,25 @@ def strain_limits(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     requires_project=True,
 )
 def pushover_summary(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Generate target displacement calculation summary report to Markdown."""
-    runs = _require_pushover(ctx)
-    lines = [
-        "# Target Displacement Summary",
-        "",
-        "| Case | Steps | Max Disp [mm] | Max Base Shear [kN] |",
-        "|---|---|---|---|",
-    ]
-    rows = []
-    for r in runs:
-        row = {
-            "case": str(r.get("name", "")),
-            "steps": int(r.get("steps") or 0),
-            "maxDispMm": float(r.get("maxDispMm") or 0.0),
-            "maxShearKn": float(r.get("maxShearKn") or 0.0),
-        }
-        rows.append(row)
-        lines.append(
-            f"| {row['case']} | {row['steps']} | {row['maxDispMm']:.2f} | {row['maxShearKn']:.1f} |"
-        )
-    path = export_fem_file(ctx, "target-displacement-summary.md", "\n".join(lines) + "\n")
+    """Write the target displacement and storey drifts of every pushover to Markdown."""
+    runs = pushover_runs(ctx)
+    rows = target_rows(runs)
+    lines = ["# Target displacement", "", *markdown(TARGET_COLUMNS, rows)]
+    for run in runs:
+        lines += [
+            "",
+            f"## Storeys at {run.where(run.judged)}, {run.label}",
+            "",
+            *markdown(MECHANISM_COLUMNS, storey_mechanism_rows(run, run.judged)),
+            "",
+            *(f"- {w}" for w in run.warnings),
+        ]
+    path = export_fem_file(ctx, "target-displacement-summary.md", "\n".join(lines).rstrip() + "\n")
     return result(
         summary={"cases": len(rows), "reportPath": str(path)},
-        tables=[
-            table(
-                "Target displacement summary",
-                [
-                    ("case", "Case"),
-                    ("steps", "Steps"),
-                    ("maxDispMm", "Max Δ", "mm"),
-                    ("maxShearKn", "Max V", "kN"),
-                ],
-                rows,
-            )
-        ],
+        tables=[table("Target displacement summary", TARGET_COLUMNS, rows)],
         notes=[f"Summary written to {path}"],
+        problems=warnings(runs),
     )
 
 
@@ -725,33 +846,32 @@ def pushover_summary(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
     "femPushoverTarget.exportTarget",
     "Export Target",
     part="fem",
-    fields=[text("filename", "JSON filename", "pushover-target-export.json")],
+    fields=[
+        text("filename", "JSON filename", "pushover-target-export.json"),
+        number("driftLimit", "Storey drift limit", 0.020, min=0.001, max=0.2),
+    ],
     requires_project=True,
 )
 def export_target(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compute target roof drift ratios against allowable threshold and export JSON deliverable."""
-    import json
-
-    runs = _require_pushover(ctx)
+    """Export the target displacement and largest storey drift of every pushover to JSON."""
+    limit = 100 * values["driftLimit"]
+    runs = pushover_runs(ctx)
     data = []
-    for r in runs:
-        max_disp = float(r.get("maxDispMm") or 0.0)
-        drifts = [float(d.get("drift", 0.0) or 0.0) for d in (r.get("storeyDrifts") or [])]
-        peak_drift = max(drifts, default=max_disp / 10000.0)
+    for run, row in zip(runs, target_rows(runs), strict=True):
+        worst = worst_storey(storey_drifts(run, run.judged))
+        over = worst["driftPct"] > limit
         data.append(
             {
-                "case": str(r.get("name", "")),
-                "steps": int(r.get("steps") or 0),
-                "maxDispMm": max_disp,
-                "maxShearKn": float(r.get("maxShearKn") or 0.0),
-                "peakDriftRatio": round(peak_drift, 5),
-                "driftOk": peak_drift <= 0.020,
+                **row,
+                "peakDriftPct": worst["driftPct"],
+                "storey": worst["storey"],
+                "driftOk": False if over else (True if run.reached else None),
             }
         )
     path = export_fem_file(
         ctx,
         values["filename"].strip() or "pushover-target-export.json",
-        json.dumps({"cases": data, "caseCount": len(data), "driftLimit": 0.020}, indent=2) + "\n",
+        format_json({"cases": data, "caseCount": len(data), "driftLimitPct": limit}),
     )
     return result(
         summary={"casesExported": len(data), "exportPath": str(path)},
@@ -759,17 +879,22 @@ def export_target(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
             table(
                 "Exported target data",
                 [
-                    ("case", "Case"),
-                    ("steps", "Steps"),
-                    ("maxDispMm", "Max Δ", "mm"),
-                    ("maxShearKn", "Max V", "kN"),
-                    ("peakDriftRatio", "Peak Drift"),
+                    *TARGET_COLUMNS[:-2],
+                    ("peakDriftPct", "Largest storey drift", "%"),
+                    ("storey", "Storey"),
                     ("driftOk", "Drift OK"),
                 ],
                 data,
             )
         ],
-        notes=[f"Validated target displacement & drift metrics exported to {path}."],
+        notes=[
+            f"Exported to {path}.",
+            (
+                f"Storey drift limit {limit:g} %, entered here; drift OK stays empty when the push "
+                "ended before its target."
+            ),
+        ],
+        problems=warnings(runs),
     )
 
 

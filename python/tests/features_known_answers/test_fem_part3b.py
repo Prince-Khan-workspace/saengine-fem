@@ -23,29 +23,29 @@ def _row_by(res: dict, key: str, value: object, table_index: int = 0) -> dict:
 
 
 def test_fem_wind_acceleration_check() -> None:
-    # Standalone defaults: H=12 m, B=18 m, D=12 m, Vb=44 m/s, Exp A (alphaBar=0.25, bBar=0.45, c=0.3, l=97.54, eps=0.3333, zmin=9.14)
-    # BNBC 2020 windComfort: 10-yr return -> speed_ratio = 0.83875 -> V_10 = 44 * 0.83875 = 36.905 m/s
+    # Standalone defaults: H=12 m, B=18 m, D=12 m, Vb=65.7 m/s (Dhaka), Exp A (alphaBar=0.25, bBar=0.45, c=0.3, l=97.54, eps=0.3333, zmin=9.14)
+    # BNBC 2020 windComfort: 10-yr return -> speed_ratio = 0.83875 -> V_10 = 65.7 * 0.83875 = 55.106 m/s
     # z_bar = max(0.6*12, 9.14) = 9.14 m; Iz = 0.3*(10/9.14)^(1/6) = 0.30453; Lz = 97.54*(9.14/10)^0.3333 = 94.660 m
-    # Vz = 0.45*(9.14/10)^0.25 * 36.905 = 16.240 m/s; N1 = 0.4*94.660/16.240 = 2.3315
-    # Rn = 7.47*2.3315 / (1 + 10.3*2.3315)^(5/3) = 0.08023; Rh = R_term(4.6*0.4*12/16.240=1.3596)=0.4847
-    # RB = R_term(2.0394)=0.3712; RL = R_term(4.5517)=0.1956 -> R = sqrt(0.08023*0.4847*0.3712*(0.53+0.47*0.1956)/0.02) = 0.67016
+    # Vz = 0.45*(9.14/10)^0.25 * 55.106 = 24.246 m/s; N1 = 0.4*94.660/24.246 = 1.5616
+    # Rn = 7.47*1.5616 / (1 + 10.3*1.5616)^(5/3) = 0.1029; Rh = R_term(0.9107) = 0.593
+    # RB = R_term(1.3660) = 0.482; RL = R_term(3.0488) = 0.274 -> R = sqrt(0.1029*0.593*0.482*(0.53+0.47*0.274)/0.02) = 0.984
     # Cfx = 0.8 - (-0.5) = 1.3; K = 1.65^0.25 / (0.25 + 1.0 + 1.0) = 0.50372
-    # sigma = 0.85 * 1.25 * 18 * 12 * 1.3 * 16.240^2 * 0.30453 * 0.50372 * 0.67016 / 500000 = 0.016278 m/s2
+    # sigma = 0.85 * 1.25 * 18 * 12 * 1.3 * 24.246^2 * 0.30453 * 0.50372 * 0.984 / 500000 = 0.0529 m/s2
     # g = sqrt(2*ln(3600*0.4)) + 0.577/sqrt(2*ln(1440)) = 3.8136 + 0.1513 = 3.9649
-    # a_peak = 3.9649 * 0.016278 / 9.81 * 1000 = 6.5788 milli-g <= 15.0 (residential) -> passes True
+    # a_peak = 3.9649 * 0.0529 / 9.81 * 1000 = 21.4 milli-g > 15.0 (residential) -> passes False
     res = features.run(
         "femWind.accelerationCheck",
         None,
         {"frequencyHz": 0.4, "damping": 0.02, "modalMassTonnes": 500.0},
     )
     assert res["problems"] == []
-    assert res["summary"]["peakAccelMg"] == pytest.approx(6.5788, rel=0.01)
+    assert res["summary"]["peakAccelMg"] == pytest.approx(21.4, rel=0.01)
     assert res["summary"]["limitMg"] == pytest.approx(15.0, rel=0.01)
-    assert res["summary"]["passes"] is True
+    assert res["summary"]["passes"] is False
 
 
 def test_fem_wind_along_wind_load(tmp_path: Path) -> None:
-    # Eurocodes (EN 1991-1-4 peakVelocityPressure): default site vb,0=44 m/s, terrain "0" (z0=0.003, zmin=1.0), I=1.0
+    # Eurocodes (EN 1991-1-4 peakVelocityPressure): vb,0=44 m/s entered, terrain "0" (z0=0.003, zmin=1.0), I=1.0
     # kr = 0.19*(0.003/0.05)^0.07 = 0.15602; cr(40) = 0.15602 * ln(40/0.003) = 1.4819
     # vm = 1.4819 * 44 = 65.203 m/s; Iv = 1 / ln(40/0.003) = 0.10528
     # qp(40) = (1 + 7*0.10528) * 0.5 * 1.25 * 65.203^2 / 1000 = 1.7370 * 2.6572 = 4.6154 kPa
@@ -54,6 +54,7 @@ def test_fem_wind_along_wind_load(tmp_path: Path) -> None:
     sdir = tmp_path / "02 Project Settings"
     sdir.mkdir()
     s = default_project_settings("EC", code_pack="eurocodes")
+    s.site.windSpeed = 44.0
     (sdir / "project-settings.json").write_text(s.model_dump_json(by_alias=True), encoding="utf-8")
     res = features.run(
         "femWind.alongWindLoad",
@@ -67,22 +68,22 @@ def test_fem_wind_along_wind_load(tmp_path: Path) -> None:
 
 
 def test_fem_wind_external_coefficients() -> None:
-    # Default pack (BNBC 2020) cladding_pressures at standalone H=12 m, Exp B (alpha=9.5, zg=274.32, Kd=0.85, V=44, I=1.0):
-    # Kz(12) = 2.01 * (12/274.32)^(2/9.5) = 1.0402 -> qh = 0.000613 * 1.0402 * 0.85 * 44^2 = 1.0496 kPa?
+    # Default pack (BNBC 2020) cladding_pressures at standalone H=12 m, Exp B (alpha=9.5, zg=274.32, Kd=0.85, V=65.7, I=1.0):
+    # Kz(12) = 2.01 * (12/274.32)^(2/9.5) = 1.0402 -> qh = 0.000613 * 1.0402 * 0.85 * 65.7^2 = 2.3402 kPa?
     # Wait: lowRiseWallFactor = 1.0 (not needed), wall zone 4 GCp(10 m2) = +0.736 / -0.826, GCpi = 0.18
-    # Note: default site exposure is "A" (alpha=7.0, zg=365.76): Kz(12) = 2.01*(12/365.76)^(2/7) = 0.7569 -> qh = 0.7638 kPa
-    # wall 4: p+ = 0.7638 * (0.7360 + 0.18) = 0.6997 kPa, p- = 0.7638 * (-0.8260 - 0.18) = -0.7684 kPa
+    # Note: default site exposure is "A" (alpha=7.0, zg=365.76): Kz(12) = 2.01*(12/365.76)^(2/7) = 0.7569 -> qh = 1.7030 kPa
+    # wall 4: p+ = 1.7030 * (0.7360 + 0.18) = 1.5599 kPa, p- = 1.7030 * (-0.8260 - 0.18) = -1.7132 kPa
     res = features.run(
         "femWind.externalCoefficients",
         None,
         {"tributaryAreaM2": 10.0, "parapetM": 1.2},
     )
     assert res["problems"] == []
-    assert res["summary"]["qhKpa"] == pytest.approx(0.7638, rel=0.01)
+    assert res["summary"]["qhKpa"] == pytest.approx(1.7030, rel=0.01)
     assert res["summary"]["zonesEvaluated"] == 7
     row_w4 = res["tables"][0]["rows"][0]
-    assert row_w4["pPosKpa"] == pytest.approx(0.6997, rel=0.01)
-    assert row_w4["pNegKpa"] == pytest.approx(-0.7684, rel=0.01)
+    assert row_w4["pPosKpa"] == pytest.approx(1.5599, rel=0.01)
+    assert row_w4["pNegKpa"] == pytest.approx(-1.7132, rel=0.01)
 
 
 def test_fem_wind_face_loads() -> None:
@@ -187,17 +188,17 @@ def test_fem_wind_shielding_factor() -> None:
 
 
 def test_fem_wind_surface_pressure() -> None:
-    # Default site Exp A (alpha=7.0, zg=365.76 m), V=44 m/s, Kd=0.85, G=0.85, I=1.0:
-    # Kz(20) = 2.01 * (20/365.76)^(2/7) = 0.8761 -> qz = 0.000613 * 0.8761 * 0.85 * 44^2 = 0.8838 kPa
-    # p_net = 0.8838 * 0.85 * (0.8 - (-0.5)) = 0.9766 kPa
+    # Default site Exp A (alpha=7.0, zg=365.76 m), V=65.7 m/s, Kd=0.85, G=0.85, I=1.0:
+    # Kz(20) = 2.01 * (20/365.76)^(2/7) = 0.8761 -> qz = 0.000613 * 0.8761 * 0.85 * 65.7^2 = 1.9705 kPa
+    # p_net = 1.9705 * 0.85 * (0.8 - (-0.5)) = 2.1774 kPa
     res = features.run(
         "femWind.surfacePressure",
         None,
         {"heightM": 20.0, "cpWindward": 0.8, "cpLeeward": -0.5},
     )
     assert res["problems"] == []
-    assert res["summary"]["qzKpa"] == pytest.approx(0.8838, rel=0.01)
-    assert res["summary"]["netPressureKpa"] == pytest.approx(0.9766, rel=0.01)
+    assert res["summary"]["qzKpa"] == pytest.approx(1.9705, rel=0.01)
+    assert res["summary"]["netPressureKpa"] == pytest.approx(2.1774, rel=0.01)
 
 
 def test_fem_wind_torsion_from_wind() -> None:
@@ -239,11 +240,11 @@ def test_fem_wind_vortex_shedding() -> None:
 
 
 def test_fem_wind_wind_profile() -> None:
-    # Default site Exp A (alpha=7.0, zg=365.76 m), V=44 m/s, Kd=0.85, I=1.0:
-    # At z = 25 m: Kz = 2.01 * (25/365.76)^(2/7) = 0.9337 -> qz = 0.000613 * 0.9337 * 0.85 * 44^2 = 0.9420 kPa
+    # Default site Exp A (alpha=7.0, zg=365.76 m), V=65.7 m/s, Kd=0.85, I=1.0:
+    # At z = 25 m: Kz = 2.01 * (25/365.76)^(2/7) = 0.9337 -> qz = 0.000613 * 0.9337 * 0.85 * 65.7^2 = 2.1003 kPa
     res = features.run("femWind.windProfile", None, {"heightM": 25.0})
     assert res["problems"] == []
-    assert res["summary"]["roofPressureKpa"] == pytest.approx(0.9420, rel=0.01)
+    assert res["summary"]["roofPressureKpa"] == pytest.approx(2.1003, rel=0.01)
     assert _row_by(res, "heightM", 25.0)["kz"] == pytest.approx(0.9337, rel=0.01)
 
 
@@ -367,9 +368,9 @@ def test_fem_loads_point_loads() -> None:
 
 
 def test_fem_loads_seismic_static_loads() -> None:
-    # Default pack (BNBC 2020), rcSmf (Ct=0.0466, m=0.9, R=8.0), Dhaka Z=0.18, SD (S=1.35, TB=0.2, TC=0.8), I=1.0:
+    # Default pack (BNBC 2020), rcSmf (Ct=0.0466, m=0.9, R=8.0), Dhaka Z=0.20, SD (S=1.35, TB=0.2, TC=0.8), I=1.0:
     # Ta = 0.0466 * 16^0.9 = 0.5651 s -> Cs_norm = 2.5 * 1.35 = 3.375
-    # Cs = (2/3) * (0.18 * 1.0 / 8.0) * 3.375 = 0.050625 -> V = 0.050625 * 10000 = 506.25 kN
+    # Cs = (2/3) * (0.20 * 1.0 / 8.0) * 3.375 = 0.05625 -> V = 0.05625 * 10000 = 562.5 kN
     # k = 1.0 + 0.5 * (0.5651 - 0.5) = 1.03255
     res = features.run(
         "femLoads.seismicStaticLoads",
@@ -378,8 +379,8 @@ def test_fem_loads_seismic_static_loads() -> None:
     )
     assert res["problems"] == []
     assert res["summary"]["periodS"] == pytest.approx(0.5651, rel=0.01)
-    assert res["summary"]["cs"] == pytest.approx(0.050625, rel=0.01)
-    assert res["summary"]["baseShearKn"] == pytest.approx(506.25, rel=0.01)
+    assert res["summary"]["cs"] == pytest.approx(0.05625, rel=0.01)
+    assert res["summary"]["baseShearKn"] == pytest.approx(562.5, rel=0.01)
     assert res["summary"]["exponentK"] == pytest.approx(1.03255, rel=0.01)
 
 
@@ -438,15 +439,15 @@ def test_fem_loads_temperature_loads() -> None:
 
 
 def test_fem_loads_wind_pressure_loads() -> None:
-    # Default site Exp A (alpha=7.0, zg=365.76), V=44 m/s, Kd=0.85, G=0.85, I=1.0:
-    # Kz(20) = 2.01 * (20/365.76)^(2/7) = 0.8761 -> qz = 0.000613 * 0.8761 * 0.85 * 44^2 = 0.8838 kPa
+    # Default site Exp A (alpha=7.0, zg=365.76), V=65.7 m/s, Kd=0.85, G=0.85, I=1.0:
+    # Kz(20) = 2.01 * (20/365.76)^(2/7) = 0.8761 -> qz = 0.000613 * 0.8761 * 0.85 * 65.7^2 = 1.9705 kPa
     res = features.run(
         "femLoads.windPressureLoads",
         None,
         {"heightM": 20.0, "widthM": 24.0, "depthM": 12.0},
     )
     assert res["problems"] == []
-    assert res["summary"]["qzRoofKpa"] == pytest.approx(0.8838, rel=0.01)
+    assert res["summary"]["qzRoofKpa"] == pytest.approx(1.9705, rel=0.01)
     assert res["summary"]["gustFactor"] == pytest.approx(0.85, rel=0.01)
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -10,6 +12,7 @@ from saengine.fem.display import (
     _Element,
     element_displacements,
     element_section_forces,
+    node_section_forces,
 )
 
 L, EI, W = 6.0, 2.0e7, -10_000.0  # m, N·m², N/m (gravity, along local z)
@@ -70,3 +73,31 @@ def test_cantilever_tip_load_follows_hermite_curve() -> None:
     x = np.linspace(0, L, STATIONS)
     assert shape[:, 2] == pytest.approx(p * x**2 * (3 * L - x) / (6 * EI))
     assert shape[-1][2] == pytest.approx(tip)
+
+
+def test_rigid_joints_carry_the_curves_between_their_faces() -> None:
+    # Fixed at both ends, 0.4 m rigid at i and 0.6 m at j: the span that bends is L - 1 m.
+    w, zones = 12e3, (0.4, 0.6)
+    free = L - sum(zones)
+    element = replace(beam(), rigid=zones)
+    v, m = w * free / 2, w * free**2 / 12
+    ends = np.array([0, v, 0, 0, 0, m, 0, v, 0, 0, 0, -m], dtype=float)
+    load = np.array([0.0, -w, 0.0])
+    x = np.linspace(0.0, L, STATIONS)
+
+    section = node_section_forces(element, ends, load)
+    from_face = np.clip(x - zones[0], 0.0, free)
+    assert section[:, 5] == pytest.approx(-m + v * from_face - w * from_face**2 / 2)
+    # The two ends are alike, as the solver gives them; the span moment is of the clear length.
+    assert section[0, 5] == pytest.approx(section[-1, 5]) == pytest.approx(-m)
+
+    still = element_displacements(element, np.zeros(6), np.zeros(6), load) @ element.axes.T
+    assert still[:, 1] == pytest.approx(-w * from_face**2 * (free - from_face) ** 2 / (24 * EI))
+
+    # Turned as a whole about i, the element stays straight, its rigid zones with it.
+    turn = 1e-3
+    u_i, u_j = np.zeros(6), np.zeros(6)
+    u_i[3:] = u_j[3:] = turn * element.axes[2]
+    u_j[:3] = turn * L * element.axes[1]
+    moved = element_displacements(element, u_i, u_j, np.zeros(3)) @ element.axes.T
+    assert moved[:, 1] == pytest.approx(turn * x)

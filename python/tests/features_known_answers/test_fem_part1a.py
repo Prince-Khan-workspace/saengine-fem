@@ -321,16 +321,16 @@ def test_fem_cfd_y_plus_check() -> None:
 
 
 def test_fem_wind_climate_apply_to_facades() -> None:
-    # Default settings: V = 44 m/s, I = 1.0; BNBC 2020 Exposure C: alpha=11.5, zg=213.36 m, Kd=0.85, G=0.85
+    # Default settings: V = 65.7 m/s (Dhaka), I = 1.0; BNBC 2020 Exposure C: alpha=11.5, zg=213.36 m, Kd=0.85, G=0.85
     # Kz(30m) = 2.01 * (30 / 213.36)^(2/11.5) = 1.4290
-    # qz = 0.000613 * 1.4290 * 0.85 * 44^2 * 1.0 * 0.85 (G) = 1.2253 kPa
+    # qz = 0.000613 * 1.4290 * 0.85 * 65.7^2 * 1.0 * 0.85 (G) = 2.7319 kPa
     res = features.run(
         "femWindClimate.applyToFacades",
         None,
         {"heightM": 30.0, "exposure": "C"},
     )
     assert res["problems"] == []
-    assert res["summary"]["roofQzKpa"] == pytest.approx(1.2253, rel=0.01)
+    assert res["summary"]["roofQzKpa"] == pytest.approx(2.7319, rel=0.01)
     assert res["summary"]["exposure"] == "C"
 
 
@@ -423,18 +423,18 @@ def test_fem_wind_climate_gumbel_fit() -> None:
 
 
 def test_fem_wind_climate_load_generation() -> None:
-    # Default settings: V = 44 m/s, Exp A (alpha=7.0, zg=365.76, zmin=9.14, Kd=0.85, G=0.85, I=1.0).
+    # Default settings: V = 65.7 m/s (Dhaka), Exp A (alpha=7.0, zg=365.76, zmin=9.14, Kd=0.85, G=0.85, I=1.0).
     # H = 20 m -> round(20/3.5) = 6 storeys, dz = 20/6 = 3.3333 m, Cp = 1.3, B = 15 m.
-    # For z <= 9.14 m (S1=3.33, S2=6.67): Kz = 2.01*(9.14/365.76)^(2/7) = 0.7007 -> q*G = 0.5947*0.85 = 0.5055?
+    # For z <= 9.14 m (S1=3.33, S2=6.67): Kz = 2.01*(9.14/365.76)^(2/7) = 0.7007 -> q*G = 1.3259*0.85 = 1.1270
     # Note: exposure_coefficient floors height at 4.57 m (default kzMinHeight):
-    # S1..S6 pressures sum * 1.3 * 15 * (20/6) = 246.4331 kN (check scaling in B as well).
+    # S1..S6 pressures sum * 1.3 * 15 * (20/6) = 549.443 kN (check scaling in B as well).
     res = features.run("femWindClimate.loadGeneration", None, {"heightM": 20.0, "widthM": 15.0})
     assert res["problems"] == []
-    assert res["summary"]["baseShearKn"] == pytest.approx(246.4331, rel=0.01)
+    assert res["summary"]["baseShearKn"] == pytest.approx(549.443, rel=0.01)
     res_double_b = features.run(
         "femWindClimate.loadGeneration", None, {"heightM": 20.0, "widthM": 30.0}
     )
-    assert res_double_b["summary"]["baseShearKn"] == pytest.approx(2.0 * 246.4331, rel=0.01)
+    assert res_double_b["summary"]["baseShearKn"] == pytest.approx(2.0 * 549.443, rel=0.01)
 
 
 def test_fem_wind_climate_return_periods() -> None:
@@ -458,12 +458,12 @@ def test_fem_wind_climate_roughness_length() -> None:
 
 def test_fem_wind_climate_sector_table() -> None:
     # 8 sectors -> step = 360 / 8 = 45.0 deg; sector 1 spans 337.5..22.5 around 0.0 deg.
-    # Default site Exp A at z = 20 m, V = 44 m/s: Kz = 2.01*(20/365.76)^(2/7) = 0.8761 -> q_ref = 0.7512 kPa.
+    # Default site Exp A at z = 20 m, V = 65.7 m/s (Dhaka): Kz = 2.01*(20/365.76)^(2/7) = 0.8761 -> q_ref = 1.6749 kPa.
     res = features.run("femWindClimate.sectorTable", None, {"nSectors": 8.0})
     assert res["problems"] == []
     assert res["summary"]["sectors"] == 8
     assert res["summary"]["stepDeg"] == pytest.approx(45.0, rel=0.01)
-    assert res["summary"]["qRefKpa"] == pytest.approx(0.7512, rel=0.01)
+    assert res["summary"]["qRefKpa"] == pytest.approx(1.6749, rel=0.01)
     r0 = res["tables"][0]["rows"][0]
     assert r0["startDeg"] == pytest.approx(337.5, rel=0.01)
     assert r0["endDeg"] == pytest.approx(22.5, rel=0.01)
@@ -492,13 +492,13 @@ def test_fem_wind_climate_shelter_factor() -> None:
 
 
 def test_fem_wind_climate_site_summary() -> None:
-    # Default site: V = 44 m/s, Exp A (alpha=7.0, zg=365.76 m), Kd = 0.85, I = 1.0
+    # Default site: V = 65.7 m/s (Dhaka), Exp A (alpha=7.0, zg=365.76 m), Kd = 0.85, I = 1.0
     # Kz(30m) = 2.01 * (30 / 365.76)^(2/7) = 0.9838
-    # qz = 0.000613 * 0.9838 * 0.85 * 44^2 = 0.9924 kPa
+    # qz = 0.000613 * 0.9838 * 0.85 * 65.7^2 = 2.2127 kPa
     res = features.run("femWindClimate.siteSummary", None, {"roofHeightM": 30.0})
     assert res["problems"] == []
-    assert res["summary"]["windSpeedMs"] == pytest.approx(44.0, rel=0.01)
-    assert res["summary"]["roofQzKpa"] == pytest.approx(0.9924, rel=0.01)
+    assert res["summary"]["windSpeedMs"] == pytest.approx(65.7, rel=0.01)
+    assert res["summary"]["roofQzKpa"] == pytest.approx(2.2127, rel=0.01)
 
 
 def test_fem_wind_climate_storm_duration() -> None:

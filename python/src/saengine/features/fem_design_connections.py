@@ -18,8 +18,121 @@ from saengine.features import (
     select,
     table,
 )
-from saengine.features.fem_common import concrete_rebar_defaults, export_fem_file, steel_defaults
+from saengine.features.design_results import members, status
+from saengine.features.fem_common import (
+    concrete_rebar_defaults,
+    export_fem_file,
+    load_objects,
+    steel_defaults,
+)
 from saengine.report.clauses import in_force
+
+#: The joints an object type can have: its field, and what the design run calls the result
+#: (the connection's own type when None).
+_JOINTS = (
+    ("connection", "End connection", None),
+    ("splice", "Splice", "coverPlate"),
+    ("basePlate", "Base plate", "basePlate"),
+)
+_KINDS = {
+    "finPlate": "Fin plate",
+    "endPlate": "Shear end plate",
+    "gusset": "Brace gusset",
+    "flangePlate": "Bolted flange plates (moment)",
+    "endPlateMoment": "Bolted end plate (moment)",
+    "hssJoint": "Hollow section joint",
+    "hssMoment": "Welded hollow section (moment)",
+    "coverPlate": "Bolted cover plates",
+}
+
+
+_SCHEDULE_COLUMNS = [
+    ("objectType", "Object Type"),
+    ("joint", "Joint"),
+    ("connectionKind", "Connection Type"),
+    ("bolts", "Bolts"),
+    ("plateMm", "Plate", "mm"),
+    ("weldMm", "Fillet weld", "mm"),
+    ("members", "Members checked"),
+    ("utilisation", "Highest DCR"),
+    ("member", "Governing member"),
+    ("check", "Governing check"),
+    ("status", "Status"),
+]
+
+
+def _scheduled(ctx: FeatureContext) -> tuple[list[dict[str, Any]], list[str]]:
+    """The joints given to the object types, with the worst check of the last design run, and
+    the notes on what was not checked."""
+    _, objects = load_objects(ctx)
+    notes = []
+    try:
+        checked = members(ctx)
+    except FeatureInputError as error:
+        checked = []
+        notes.append(f"The joints have no checks yet. {error}")
+    rows = []
+    for type_id, obj in objects.items():
+        for field, title, named in _JOINTS:
+            joint = getattr(obj, field, None)
+            if joint is None:
+                continue
+            kind = named or getattr(joint, "type", None)
+            found = [
+                (math.inf if c.get("utilisation") is None else c["utilisation"], m["member"], c)
+                for m in checked
+                if m.get("type") == type_id
+                for run in m.get("connections") or []
+                if run.get("connection") == kind
+                for c in run["checks"]
+            ]
+            worst = max(found, key=lambda f: (status(f[2]) == "Fail", f[0]), default=None)
+            if checked and not found:
+                reasons = {
+                    note
+                    for m in checked
+                    if m.get("type") == type_id
+                    for note in (m.get("section") or {}).get("notes") or []
+                    if str(note).startswith("connection not checked")
+                }
+                notes += [f"{type_id}: {reason}." for reason in sorted(reasons)]
+            grade = getattr(joint, "boltGrade", None)
+            rows.append(
+                {
+                    "objectType": type_id,
+                    "joint": title,
+                    "connectionKind": _KINDS.get(kind, kind or title),
+                    "bolts": f"{joint.rows} rows M{joint.boltDiameter:g} {grade}"
+                    if grade and hasattr(joint, "rows") and hasattr(joint, "boltDiameter")
+                    else None,
+                    "plateMm": getattr(joint, "plateThickness", None),
+                    "weldMm": getattr(joint, "weldSize", None),
+                    "members": len({f[1] for f in found}),
+                    "utilisation": worst[0] if worst else None,
+                    "member": worst[1] if worst else None,
+                    "check": worst[2]["name"] if worst else None,
+                    "status": status(worst[2]) if worst else "Not checked",
+                }
+            )
+        for joint in getattr(obj, "connections", None) or []:
+            rows.append(
+                {
+                    "objectType": type_id,
+                    "joint": f"Precast, {joint.at}",
+                    "connectionKind": {
+                        "bearing": "Bearing",
+                        "dowel": "Dowels",
+                        "corbelBearing": "Bearing on a corbel",
+                        "weldedPlate": "Welded plate",
+                    }.get(joint.kind, joint.kind),
+                    "status": "See the precast checks",
+                }
+            )
+    if not rows:
+        notes.insert(
+            0, "No object type has a connection, a splice or a base plate: give one in 04 Objects."
+        )
+    return rows, notes
 
 
 def _resolve_bolt_grade(grade: str) -> str:
@@ -58,7 +171,7 @@ def shear_connection(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
         v_bolt = steel_connections.bolt_shear_capacity(
             _resolve_bolt_grade(values["boltGrade"]), values["boltDiameterMm"], planes=1
         )
-    v_bolt_kn = v_bolt / 1000.0 if v_bolt > 500 else v_bolt
+    v_bolt_kn = v_bolt / 1000.0
     cap_kn = v_bolt_kn * int(values["bolts"])
     dcr = values["shearKn"] / max(cap_kn, 1e-6)
     rows = [
@@ -176,8 +289,8 @@ def bolt_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     with in_force(ctx.root):
         vs = steel_connections.bolt_shear_capacity(grade, values["diameterMm"], planes=1)
         vt, _ = steel_connections.bolt_tension_capacity(grade, values["diameterMm"])
-    vs_kn = vs / 1000.0 if vs > 500 else vs
-    vt_kn = vt / 1000.0 if vt > 500 else vt
+    vs_kn = vs / 1000.0
+    vt_kn = vt / 1000.0
     rv, rt = (
         values["shearDemandKn"] / max(vs_kn, 1e-6),
         values["tensionDemandKn"] / max(vt_kn, 1e-6),
@@ -229,7 +342,7 @@ def weld_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
         fw_per_mm = steel_connections.fillet_capacity_per_mm(
             values["legSizeMm"], values["electrodeFexxMpa"]
         )
-    fw_kn_mm = fw_per_mm / 1000.0 if fw_per_mm > 100 else fw_per_mm
+    fw_kn_mm = fw_per_mm / 1000.0
     cap_kn = fw_kn_mm * values["weldLengthMm"]
     dcr = values["appliedForceKn"] / max(cap_kn, 1e-6)
     rows = [
@@ -286,7 +399,7 @@ def plate_bearing(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
         cap = steel_connections.bearing_capacity(
             values["boltDiameterMm"], values["plateThicknessMm"], fu, values["clearEdgeMm"]
         )
-    cap_kn = cap / 1000.0 if cap > 500 else cap
+    cap_kn = cap / 1000.0
     dcr = values["boltShearKn"] / max(cap_kn, 1e-6)
     rows = [
         {
@@ -327,31 +440,73 @@ def plate_bearing(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     requires_project=True,
 )
 def connection_report(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Issue a Markdown calculation summary sheet for standard bolt and weld connection capacities."""
+    """The connections of the project with their governing checks, and the strength of one
+    reference bolt and weld, in a Markdown sheet."""
     with in_force(ctx.root):
-        vb = steel_connections.bolt_shear_capacity("8.8", values["boltDiaMm"], planes=1)
-        tb, _ = steel_connections.bolt_tension_capacity("8.8", values["boltDiaMm"])
-        fw = steel_connections.fillet_capacity_per_mm(values["weldMm"], 480.0)
-    vb_kn = vb / 1000.0 if vb > 500 else vb
-    tb_kn = tb / 1000.0 if tb > 500 else tb
-    fw_kn = fw / 1000.0 if fw > 100 else fw
-    md = f"# Steel Connection Capacity Report\n\n- Bolt M{values['boltDiaMm']:g} (8.8) Shear: {vb_kn:.2f} kN\n- Bolt Tension: {tb_kn:.2f} kN\n- Fillet Weld {values['weldMm']:g} mm: {fw_kn:.3f} kN/mm\n"
-    path = export_fem_file(ctx, "connection-report.md", md)
-    rows = [
-        {"item": "Bolt Shear", "val": vb_kn, "unit": "kN"},
-        {"item": "Bolt Tension", "val": tb_kn, "unit": "kN"},
-        {"item": "Weld Capacity", "val": fw_kn, "unit": "kN/mm"},
+        shear = steel_connections.bolt_shear_capacity("8.8", values["boltDiaMm"], planes=1)
+        tension, _ = steel_connections.bolt_tension_capacity("8.8", values["boltDiaMm"])
+        weld = steel_connections.fillet_capacity_per_mm(values["weldMm"], 480.0)
+    capacities = [
+        {
+            "item": f"Bolt M{values['boltDiaMm']:g} 8.8, shear, one plane",
+            "val": shear / 1000.0,
+            "unit": "kN",
+        },
+        {
+            "item": f"Bolt M{values['boltDiaMm']:g} 8.8, tension",
+            "val": tension / 1000.0,
+            "unit": "kN",
+        },
+        {
+            "item": f"Fillet weld {values['weldMm']:g} mm, electrode 480 MPa",
+            "val": weld / 1000.0,
+            "unit": "kN/mm",
+        },
     ]
+    rows, notes = _scheduled(ctx)
+
+    def dcr(value: float | None) -> str:
+        return "-" if value is None else f"{value:.3f}"
+
+    lines = [
+        "# Steel Connection Report",
+        "",
+        "## Connections of the project",
+        "",
+        "| Object type | Joint | Kind | Members checked | Highest DCR | Governing | Status |",
+        "|---|---|---|---|---|---|---|",
+        *(
+            f"| {r['objectType']} | {r['joint']} | {r['connectionKind']} | {r.get('members', '-')} "
+            f"| {dcr(r.get('utilisation'))} | {r.get('member') or '-'}: {r.get('check') or '-'} "
+            f"| {r['status']} |"
+            for r in rows
+        ),
+        "",
+        *(f"- {n}" for n in notes),
+        "",
+        "## Design strength of one reference bolt and weld",
+        "",
+        *(f"- {c['item']}: {c['val']:.3f} {c['unit']}" for c in capacities),
+    ]
+    path = export_fem_file(ctx, "connection-report.md", "\n".join(lines) + "\n")
     return result(
-        summary={"boltShearKn": vb_kn, "boltTensionKn": tb_kn, "reportPath": str(path)},
+        summary={
+            "connections": len(rows),
+            "failed": sum(r["status"] == "Fail" for r in rows),
+            "notChecked": sum(r["status"] == "Not checked" for r in rows),
+            "boltShearKn": shear / 1000.0,
+            "boltTensionKn": tension / 1000.0,
+            "reportPath": str(path),
+        },
         tables=[
+            table("Connections of the project", _SCHEDULE_COLUMNS, rows),
             table(
-                "Connection capacity summary",
-                [("item", "Component"), ("val", "Capacity"), ("unit", "Unit")],
-                rows,
-            )
+                "Reference bolt and weld",
+                [("item", "Component"), ("val", "Design strength"), ("unit", "Unit")],
+                capacities,
+            ),
         ],
-        notes=[f"Connection report written to {path}"],
+        notes=[f"Connection report written to {path}", *notes],
     )
 
 
@@ -370,7 +525,8 @@ def edge_distance(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     """Verify bolt edge and end distances against code minimum and maximum limits."""
     with in_force(ctx.root):
         e_min = steel_connections.min_edge(values["boltDiameterMm"])
-    e_max = min(12.0 * values["plateThicknessMm"], 150.0)
+        limits = steel_connections.connection_data()
+        e_max = min(limits.maxEdgeThickness * values["plateThicknessMm"], limits.maxEdge)
     ok = e_min <= values["providedEdgeMm"] <= e_max
     rows = [
         {"minEdgeMm": e_min, "providedMm": values["providedEdgeMm"], "maxEdgeMm": e_max, "ok": ok}
@@ -499,30 +655,18 @@ def stiffener_design(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
     requires_project=False,
 )
 def connection_schedule(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compile schedule of connection types and capacities across project steel object types."""
-    from saengine.features.fem_common import load_objects
-
-    _, objs = load_objects(ctx)
-    rows = []
-    for oid, obj in objs.items():
-        conn = getattr(obj, "connection", None)
-        if conn is not None:
-            rows.append(
-                {
-                    "objectType": oid,
-                    "connectionKind": str(getattr(conn, "kind", type(conn).__name__)),
-                }
-            )
+    """The connections, splices and base plates given to the object types, with the governing
+    check of each in the last design run."""
+    rows, notes = _scheduled(ctx)
     return result(
-        summary={"scheduledTypes": len(rows)},
-        tables=[
-            table(
-                "Project steel connection schedule",
-                [("objectType", "Object Type"), ("connectionKind", "Connection Type")],
-                rows or [{"objectType": "None configured", "connectionKind": "-"}],
-            )
-        ],
-        notes=["Reads connection assignments from 04 Objects/objects.json."],
+        summary={
+            "scheduledTypes": len({r["objectType"] for r in rows}),
+            "connections": len(rows),
+            "failed": sum(r["status"] == "Fail" for r in rows),
+            "notChecked": sum(r["status"] == "Not checked" for r in rows),
+        },
+        tables=[table("Project steel connection schedule", _SCHEDULE_COLUMNS, rows)],
+        notes=notes,
     )
 
 

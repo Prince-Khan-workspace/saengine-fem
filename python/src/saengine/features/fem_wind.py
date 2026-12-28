@@ -24,7 +24,7 @@ from saengine.features.fem_common import (
     optional_osmodel,
     require_cfd_results,
     require_results,
-    site_params,
+    wind_site,
 )
 from saengine.fem import (
     gust_response,
@@ -76,7 +76,7 @@ def wind_cases(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
 def wind_profile(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Compute height-wise wind exposure factor Kz and velocity pressure qz(z)."""
     settings = load_settings(ctx)
-    _, _, vb, _, imp, exp = site_params(settings)
+    vb, imp, exp = wind_site(settings)
     h_max = values["heightM"]
     zs = [round(h_max * f, 2) for f in (0.2, 0.4, 0.6, 0.8, 1.0)]
     rows = []
@@ -112,7 +112,7 @@ def gust_factor(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Compute rigid vs flexible gust effect factor and building dynamic wind sensitivity."""
     settings = load_settings(ctx)
     bim = load_bim(ctx)
-    _, _, vb, _, _imp, exp = site_params(settings)
+    vb, _imp, exp = wind_site(settings)
     h_m = building_height_m(bim)
     w_m, d_m = building_plan_dims_m(bim)
     with in_force(ctx.root):
@@ -160,7 +160,7 @@ def gust_factor(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
 def surface_pressure(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Compute net windward and leeward facade pressures from velocity pressure and Cp."""
     settings = load_settings(ctx)
-    _, _, vb, _, imp, exp = site_params(settings)
+    vb, imp, exp = wind_site(settings)
     with in_force(ctx.root):
         qz = loads.velocity_pressure(values["heightM"], vb, exp, imp)
         gf = loads.gust_factor(values["heightM"], exp)
@@ -467,7 +467,7 @@ def shielding_factor(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
 def turbulence_intensity(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Compute atmospheric boundary layer turbulence intensity Iz(z) by terrain exposure."""
     settings = load_settings(ctx)
-    _, _, _, _, _, exp = site_params(settings)
+    _, _, exp = wind_site(settings)
     with in_force(ctx.root):
         iz = gust_response.turbulence(values["heightM"], exp)
     rows = [
@@ -506,7 +506,7 @@ def external_coefficients(ctx: FeatureContext, values: dict[str, Any]) -> dict[s
     """Compute local cladding and roof zone net pressures from active code pack."""
     settings = load_settings(ctx)
     bim = load_bim(ctx)
-    _, _, vb, _, imp, exp = site_params(settings)
+    vb, imp, exp = wind_site(settings)
     h_m = building_height_m(bim)
     w_m, d_m = building_plan_dims_m(bim)
     with in_force(ctx.root):
@@ -687,7 +687,7 @@ def along_wind_load(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     from types import SimpleNamespace
 
     settings = load_settings(ctx)
-    _, _, vb, _, imp, exp = site_params(settings)
+    vb, imp, exp = wind_site(settings)
     wind_cfg = SimpleNamespace(
         directionality=getattr(settings.wind, "directionality", None),
         topographic=getattr(settings.wind, "topographic", None),
@@ -852,7 +852,7 @@ def acceleration_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
     """Evaluate peak top-floor wind-induced acceleration [milli-g] against comfort criteria."""
     settings = load_settings(ctx)
     bim = load_bim(ctx)
-    _, _, vb, _, _, exp = site_params(settings)
+    vb, _, exp = wind_site(settings)
     h_m = building_height_m(bim)
     w_m, d_m = building_plan_dims_m(bim)
     occ = str(getattr(getattr(settings, "occupancy", None), "use", None) or "residential")
@@ -927,7 +927,7 @@ def wind_tunnel_compare(ctx: FeatureContext, values: dict[str, Any]) -> dict[str
     data = require_cfd_results(ctx)
     settings = load_settings(ctx)
     bim = load_bim(ctx)
-    _, _, vb, _, imp, exp = site_params(settings)
+    vb, imp, exp = wind_site(settings)
     h_m = building_height_m(bim)
     with in_force(ctx.root):
         qz = loads.velocity_pressure(h_m, vb, exp, imp) * loads.gust_factor(h_m, exp)

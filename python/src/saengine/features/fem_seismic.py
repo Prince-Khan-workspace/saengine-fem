@@ -23,6 +23,7 @@ from saengine.features import (
 from saengine.features.fem_common import (
     building_height_m,
     building_plan_dims_m,
+    elastic_spectrum,
     export_fem_file,
     load_bim,
     load_materials,
@@ -31,7 +32,7 @@ from saengine.features.fem_common import (
     optional_osmodel,
     parse_series,
     require_results,
-    site_params,
+    seismic_site,
 )
 from saengine.fem import (
     irregularity,
@@ -106,7 +107,7 @@ def seismic_cases(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
 def response_spectrum(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Generate the site elastic and reduced design response spectrum from the active code pack."""
     settings = load_settings(ctx)
-    sc, z_val, _, r_fac, imp, _ = site_params(settings)
+    sc, z_val, r_fac, imp = seismic_site(settings)
     periods = [0.05, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0, 1.5, 2.0, 3.0, 4.0]
     rows = []
     with in_force(ctx.root):
@@ -116,7 +117,7 @@ def response_spectrum(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
                 sa = spectral_hazard.spectral_acceleration(t, hazard)
                 cs = spectral_hazard.response_coefficient(t, hazard, imp, r_fac)
             else:
-                sa = loads.normalized_spectrum(t, sc, damping=values["damping"]) * z_val
+                sa = elastic_spectrum(t, sc, z_val, values["damping"])
                 cs = loads.design_acceleration(t, sc, z_val, imp, r_fac, damping=values["damping"])
             rows.append({"periodS": t, "elasticSaG": sa, "designCs": cs})
     return result(
@@ -459,7 +460,7 @@ def torsion_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
 def seismic_coefficient(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Derive seismic base shear coefficient Cs and base shear V from code spectrum and period."""
     settings = load_settings(ctx)
-    sc, z_val, _, r_fac, imp, _ = site_params(settings)
+    sc, z_val, r_fac, imp = seismic_site(settings)
     sys_id = str(getattr(getattr(settings, "seismic", None), "system", None) or "rcSmf")
     with in_force(ctx.root):
         t = loads.approximate_period(values["heightM"], sys_id)
@@ -781,12 +782,9 @@ def spectrum_matching(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
     periods = [0.1, 0.2, 0.5, 1.0, 1.5, 2.0]
     sa_rec = spectral_matching.spectrum(dt, acc, periods, values["damping"])
     settings = load_settings(ctx)
-    sc, z_val, _, _, _, _ = site_params(settings)
+    sc, z_val, _, _ = seismic_site(settings)
     with in_force(ctx.root):
-        sa_tar = [
-            loads.normalized_spectrum(t, sc, damping=values["damping"]) * max(z_val, 0.1)
-            for t in periods
-        ]
+        sa_tar = [elastic_spectrum(t, sc, z_val, values["damping"]) for t in periods]
     rows = [
         {"periodS": t, "recordSaG": float(r), "targetSaG": tar, "ratio": float(r) / max(tar, 1e-6)}
         for t, r, tar in zip(periods, sa_rec, sa_tar, strict=True)
@@ -1088,12 +1086,12 @@ def redundancy_factor(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
 def spectrum_compare(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Overlay elastic site spectrum and reduced design spectrum across building period range."""
     settings = load_settings(ctx)
-    sc, z_val, _, r_fac, imp, _ = site_params(settings)
+    sc, z_val, r_fac, imp = seismic_site(settings)
     periods = [0.05, 0.15, 0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 3.0]
     rows = []
     with in_force(ctx.root):
         for t in periods:
-            el = loads.normalized_spectrum(t, sc, damping=values["damping"]) * z_val
+            el = elastic_spectrum(t, sc, z_val, values["damping"])
             des = loads.design_acceleration(t, sc, z_val, imp, r_fac, damping=values["damping"])
             rows.append(
                 {
@@ -1132,7 +1130,7 @@ def seismic_report(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     """Compile seismic parameters, base shears, and drift checks into a Markdown report."""
     out_dir, model_path = require_results(ctx)
     settings = load_settings(ctx)
-    sc, z_val, _, r_fac, imp, _ = site_params(settings)
+    sc, z_val, r_fac, imp = seismic_site(settings)
     resp = story_results.view(out_dir, model_path)
     seis_cases = [c for c in resp.get("cases", []) if story_results.is_seismic(c)]
     lines = [

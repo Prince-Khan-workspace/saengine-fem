@@ -15,14 +15,26 @@ from saengine.features import (
     select,
     table,
 )
+from saengine.features.fem_capacity import (
+    CASES,
+    DESIGN_SHEAR_HELP,
+    OVERSTRENGTH_COLUMNS,
+    TARGET_COLUMNS,
+    markdown,
+    overstrength_rows,
+    pushover_model,
+    pushover_runs,
+    target_rows,
+    warnings,
+)
 from saengine.features.fem_common import (
     export_fem_file,
+    format_json,
     load_manifest,
     load_settings,
-    optional_osmodel,
-    require_results,
+    results_dir,
 )
-from saengine.fem import acceptance, nonlinear
+from saengine.fem import nonlinear
 
 
 @feature(
@@ -42,37 +54,113 @@ from saengine.fem import acceptance, nonlinear
     requires_project=False,
 )
 def pushover_case(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Configure pushover direction, target roof drift, and displacement increment size."""
-    settings = load_settings(ctx)
-    configured = getattr(getattr(settings, "analysis", None), "pushover", None) is not None
+    """Set the direction, roof drift and steps of the pushover in the project settings."""
+    current = getattr(getattr(load_settings(ctx), "analysis", None), "pushover", None)
+    direction, steps = values["direction"], int(values["steps"])
     rows = [
         {
-            "direction": values["direction"],
-            "targetDrift": values["targetDriftRatio"],
-            "steps": int(values["steps"]),
-            "projectConfigured": configured,
+            "source": "Entered here",
+            "direction": direction,
+            "targetDriftPct": 100 * values["targetDriftRatio"],
+            "steps": steps,
         }
     ]
+    if current is not None and ctx.root is not None:
+        rows.append(
+            {
+                "source": "Project settings",
+                "direction": ", ".join(current.directions),
+                "targetDriftPct": current.targetDrift,
+                "steps": current.steps,
+            }
+        )
+    notes = ["The pushover starts from the state under gravity and is controlled at the roof."]
+    apply = None
+    if ctx.root is None:
+        pass
+    elif direction.endswith("-"):
+        notes.append("The engine pushes along +X and +Y only, so this case cannot be applied.")
+    elif values["targetDriftRatio"] > 0.10:
+        notes.append("The project settings take a roof drift of 10 % at most.")
+    else:
+        apply = (
+            "Set in Project Settings",
+            [
+                {
+                    "action": "settings.analysis",
+                    "params": {
+                        "set": {
+                            "pushover": {
+                                "directions": [direction[0]],
+                                "targetDrift": 100 * values["targetDriftRatio"],
+                                "steps": max(steps, 10),
+                            }
+                        }
+                    },
+                }
+            ],
+        )
+        notes.append("Applying it leaves only this direction. Run All then runs the pushover.")
     return result(
         summary={
-            "direction": values["direction"],
+            "direction": direction,
             "targetDrift": values["targetDriftRatio"],
-            "steps": int(values["steps"]),
+            "steps": steps,
         },
         tables=[
             table(
-                "Pushover case specification",
+                "Pushover case",
                 [
+                    ("source", "Source"),
                     ("direction", "Direction"),
-                    ("targetDrift", "Target Drift"),
+                    ("targetDriftPct", "Target roof drift", "%"),
                     ("steps", "Steps"),
-                    ("projectConfigured", "In Settings"),
                 ],
                 rows,
             )
         ],
-        notes=["Displacement-controlled static nonlinear pushover from gravity-preloaded state."],
+        notes=notes,
+        apply=apply,
     )
+
+
+LOG_COLUMNS = [
+    ("model", "Results"),
+    ("case", "Case"),
+    ("type", "Type"),
+    ("completedSteps", "Steps done"),
+    ("requestedSteps", "Steps asked"),
+    ("earlyStop", "Stopped early"),
+    ("warning", "Warning"),
+]
+
+
+def _log_rows(ctx: FeatureContext) -> list[dict[str, Any]]:
+    """Every case of the last run of the linear model and of the pushover."""
+    folders = []
+    linear = results_dir(ctx)
+    if linear is not None:
+        folders.append(("Analysis", linear))
+    for name in ("08 FEM", "08 Analysis"):
+        path = ctx.path(f"{name}/pushover.results")
+        if path is not None and (path / "manifest.json").is_file():
+            folders.append(("Pushover", path))
+            break
+    if not folders:
+        raise FeatureInputError("Run the analysis first: there are no results to read.")
+    return [
+        {
+            "model": label,
+            "case": c["case_name"],
+            "type": str(c["result_type"]).removesuffix("Results"),
+            "completedSteps": c.get("completed_steps"),
+            "requestedSteps": c.get("n_steps_requested") or None,
+            "earlyStop": bool(c.get("early_stop")),
+            "warning": " ".join(c.get("warnings") or []),
+        }
+        for label, folder in folders
+        for c in load_manifest(folder)["cases"]
+    ]
 
 
 @feature(
@@ -96,19 +184,21 @@ def pushover_case(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     requires_project=False,
 )
 def nonlinear_settings(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Configure Newton-Raphson equilibrium tolerance and tangent update strategy."""
+    """Newton-Raphson tolerance and tangent update strategy, as a note for the solver."""
+    tolerance = values["tolDisp"]
     rows = [
         {
             "algorithm": values["algorithm"],
             "maxIterations": int(values["maxIterations"]),
-            "tolDisp": values["tolDisp"],
+            "tolDisp": f"{tolerance:g}",
         }
     ]
     return result(
         summary={
             "algorithm": values["algorithm"],
             "maxIterations": int(values["maxIterations"]),
-            "tolerance": values["tolDisp"],
+            # Results are rounded to four decimals, which would show 1e-5 as 0.
+            "tolerance": tolerance if tolerance >= 1e-3 else f"{tolerance:g}",
         },
         tables=[
             table(
@@ -122,7 +212,8 @@ def nonlinear_settings(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
             )
         ],
         notes=[
-            "Krylov-Newton accelerates convergence across concrete cracking and rebar yielding."
+            "Krylov-Newton accelerates convergence across concrete cracking and rebar yielding.",
+            "These values are not stored: the project's pushover runs with its own solver settings.",
         ],
     )
 
@@ -418,10 +509,16 @@ def second_order(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=False,
 )
 def load_steps(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Configure two-stage gravity-then-lateral nonlinear incremental loading schedule."""
+    """The two stages of a pushover: gravity first, then the lateral push."""
+    gravity = "the gravity loads"
+    try:
+        _, model = pushover_model(ctx)
+        gravity = next(a["name"] for a in model["analyses"] if a["type"] == "Static")
+    except (FeatureInputError, StopIteration):
+        pass
     rows = [
         {
-            "stage": "1. Gravity preload (D + 0.5L)",
+            "stage": f"1. {gravity}",
             "steps": int(values["gravitySteps"]),
             "control": "Load Control",
         },
@@ -527,33 +624,12 @@ def line_search(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=True,
 )
 def convergence_log(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Inspect nonlinear step completion and early-stop convergence warnings from 08 FEM/model.results."""
-    out_dir, _ = require_results(ctx)
-    manifest = load_manifest(out_dir)
-    rows = [
-        {
-            "case": str(c.get("case_name", "")),
-            "type": str(c.get("result_type", "")),
-            "completedSteps": int(c.get("completed_steps") or 1),
-            "earlyStop": bool(c.get("early_stop", False)),
-        }
-        for c in manifest.get("cases", [])
-    ]
+    """The steps every analysis case finished, and the ones that stopped early."""
+    rows = sorted(_log_rows(ctx), key=lambda r: not r["earlyStop"])
     return result(
         summary={"cases": len(rows), "earlyStops": sum(1 for r in rows if r["earlyStop"])},
-        tables=[
-            table(
-                "Analysis convergence log",
-                [
-                    ("case", "Case"),
-                    ("type", "Type"),
-                    ("completedSteps", "Steps"),
-                    ("earlyStop", "Early Stop"),
-                ],
-                rows,
-            )
-        ],
-        notes=["Reports step completion and solver warnings from 08 FEM/model.results."],
+        tables=[table("Convergence of the last run", LOG_COLUMNS, rows)],
+        notes=["Cases that stopped early come first."],
     )
 
 
@@ -565,58 +641,56 @@ def convergence_log(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     requires_project=True,
 )
 def restart_point(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compute checkpoint schedule and estimate storage overhead against 08 FEM/model.osmodel."""
-    import json
-
-    _, model = optional_osmodel(ctx)
-    if model is None:
-        raise FeatureInputError(
-            "Derive 08 FEM/model.osmodel first to configure restart checkpoints."
+    """Plan checkpoints along the steps of the pushovers and estimate their size."""
+    _, model = pushover_model(ctx)
+    interval = int(values["saveIntervalSteps"])
+    nodes, elements = len(model["nodes"]), len(model["elements"])
+    rows = []
+    for a in model["analyses"]:
+        if a["type"] != "Pushover":
+            continue
+        steps = round(abs(float(a["target_disp"])) / abs(float(a["step_size"])))
+        saves = math.ceil(steps / interval)
+        rows.append(
+            {
+                "case": a["name"],
+                "steps": steps,
+                "intervalSteps": interval,
+                "checkpoints": saves,
+                "estimatedStorageKb": saves * (nodes * 6 * 8 + elements * 12 * 8) / 1024.0,
+            }
         )
-    interval = max(1, int(values["saveIntervalSteps"]))
-    nodes = len(model.get("nodes", []))
-    elements = len(model.get("elements", []))
-    cases = model.get("cases") or model.get("loadCases") or []
-    total_steps = sum(int(c.get("steps", 50) or 50) for c in cases if isinstance(c, dict)) or 50
-    checkpoints = max(1, math.ceil(total_steps / interval))
-    est_kb = round(checkpoints * (nodes * 6 * 8 + elements * 12 * 8) / 1024.0, 1)
-    payload = {
-        "saveIntervalSteps": interval,
-        "nodes": nodes,
-        "elements": elements,
-        "totalPlannedSteps": total_steps,
-        "estimatedCheckpoints": checkpoints,
-        "estimatedStorageKb": est_kb,
-    }
-    path = export_fem_file(ctx, "nonlinear-checkpoint.json", json.dumps(payload, indent=2) + "\n")
-    rows = [
-        {
-            "intervalSteps": interval,
-            "checkpoints": checkpoints,
-            "estimatedStorageKb": est_kb,
-            "checkpointPath": str(path),
-        }
-    ]
+    checkpoints = sum(r["checkpoints"] for r in rows)
+    size = sum(r["estimatedStorageKb"] for r in rows)
+    path = export_fem_file(
+        ctx,
+        "nonlinear-checkpoint.json",
+        format_json({"nodes": nodes, "elements": elements, "cases": rows}),
+    )
     return result(
         summary={
             "saveIntervalSteps": interval,
             "estimatedCheckpoints": checkpoints,
-            "estimatedStorageKb": est_kb,
+            "estimatedStorageKb": size,
             "checkpointPath": str(path),
         },
         tables=[
             table(
-                "Restart checkpoint schedule",
+                "Checkpoint plan",
                 [
-                    ("intervalSteps", "Interval"),
+                    ("case", "Case"),
+                    ("steps", "Steps"),
+                    ("intervalSteps", "Every"),
                     ("checkpoints", "Checkpoints"),
-                    ("estimatedStorageKb", "Est. Size", "KB"),
-                    ("checkpointPath", "Metadata Path"),
+                    ("estimatedStorageKb", "Estimated size", "KB"),
                 ],
                 rows,
             )
         ],
-        notes=[f"Checkpoint plan ({checkpoints} saves, ~{est_kb} KB) written to {path}."],
+        notes=[
+            f"The plan is written to {path}.",
+            "A plan only: the engine keeps every step but cannot restart a run from one.",
+        ],
     )
 
 
@@ -634,7 +708,9 @@ def concrete_cracking(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
     ec = 4700.0 * math.sqrt(fc)
     eps_cr = ft / ec
     ets = 0.1 * ec
-    rows = [{"ftMpa": ft, "ecMpa": ec, "crackingStrain": eps_cr, "softeningSlopeEtsMpa": ets}]
+    rows = [
+        {"ftMpa": ft, "ecMpa": ec, "crackingStrainPermil": 1e3 * eps_cr, "softeningEtsMpa": ets}
+    ]
     return result(
         summary={"tensileStrengthMpa": ft, "crackingStrain": eps_cr, "softeningEtsMpa": ets},
         tables=[
@@ -643,13 +719,13 @@ def concrete_cracking(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
                 [
                     ("ftMpa", "ft", "MPa"),
                     ("ecMpa", "Ec", "MPa"),
-                    ("crackingStrain", "εcr"),
+                    ("crackingStrainPermil", "εcr", "‰"),
                     ("softeningEtsMpa", "Ets", "MPa"),
                 ],
                 rows,
             )
         ],
-        notes=["Matches saengine.fem.nonlinear.FiberMaterials.concrete linear tension softening."],
+        notes=["The linear tension softening of the fibre sections of the pushover."],
     )
 
 
@@ -816,44 +892,60 @@ def hysteresis_rules(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
     "Drift Capacity",
     part="fem",
     fields=[
-        number("buildingHeightM", "Building height H", 12.0, unit="m", min=3.0),
-        number("targetDriftRatio", "Target drift limit", 0.025, min=0.005),
+        number(
+            "buildingHeightM",
+            "Height of the control point (0 = of the model)",
+            0.0,
+            unit="m",
+            min=0.0,
+        ),
+        number("targetDriftRatio", "Roof drift to reach", 0.025, min=0.0005),
+        CASES,
     ],
     requires_project=True,
 )
 def drift_capacity(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compare achieved pushover roof drift against target drift capacity."""
-    out_dir, model_path = require_results(ctx)
-    runs = acceptance.pushover_results(out_dir, model_path)
-    if not runs:
-        raise FeatureInputError("No pushover results found in 08 FEM/model.results.")
+    """Compare the roof drift every pushover reached with the one asked for."""
+    runs = pushover_runs(ctx, values["case"])
+    wanted = 100 * values["targetDriftRatio"]
     rows = []
-    for r in runs:
-        d_mm = float(r.get("maxDispMm") or 0.0)
-        dr = (d_mm / 1000.0) / values["buildingHeightM"]
+    for run in runs:
+        height = values["buildingHeightM"] or run.height
+        reached = float(run.disp[-1]) / (10 * height)
         rows.append(
             {
-                "case": str(r.get("name", "")),
-                "achievedDrift": dr,
-                "targetDrift": values["targetDriftRatio"],
-                "ok": dr >= values["targetDriftRatio"],
+                "case": run.code,
+                "heightM": height,
+                "dispMm": float(run.disp[-1]),
+                "achievedDrift": reached,
+                "targetDrift": wanted,
+                "ok": reached >= wanted * (1 - 1e-9),
             }
         )
+    least = min(rows, key=lambda r: r["achievedDrift"])
     return result(
-        summary={"cases": len(rows), "maxAchievedDrift": max(r["achievedDrift"] for r in rows)},
+        summary={
+            "cases": len(rows),
+            "leastCase": least["case"],
+            "leastDriftPct": least["achievedDrift"],
+            "reached": all(r["ok"] for r in rows),
+        },
         tables=[
             table(
-                "Pushover roof drift capacity check",
+                "Roof drift of the pushovers",
                 [
                     ("case", "Case"),
-                    ("achievedDrift", "Achieved"),
-                    ("targetDrift", "Target"),
+                    ("heightM", "Height", "m"),
+                    ("dispMm", "Last roof Δ", "mm"),
+                    ("achievedDrift", "Roof drift reached", "%"),
+                    ("targetDrift", "Asked for", "%"),
                     ("ok", "Reached"),
                 ],
                 rows,
             )
         ],
-        notes=["Confirms pushover reached at least the target roof drift."],
+        notes=["The drift asked for is entered here; it is not a value of the code pack."],
+        problems=warnings(runs),
     )
 
 
@@ -861,33 +953,32 @@ def drift_capacity(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     "femNonlinear.overstrengthFactor",
     "Overstrength Factor",
     part="fem",
-    fields=[number("designShearKn", "Design base shear Vd", 300.0, unit="kN", min=1.0)],
+    fields=[
+        number(
+            "designShearKn",
+            "Design base shear Vd (0 = of the model)",
+            0.0,
+            unit="kN",
+            min=0.0,
+            help=DESIGN_SHEAR_HELP,
+        ),
+        CASES,
+    ],
     requires_project=True,
 )
 def overstrength_factor(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Derive system overstrength factor Ω from pushover peak shear vs design shear."""
-    out_dir, model_path = require_results(ctx)
-    runs = acceptance.pushover_results(out_dir, model_path)
-    if not runs:
-        raise FeatureInputError("No pushover results found in 08 FEM/model.results.")
-    rows = [
-        {
-            "case": str(r.get("name", "")),
-            "peakShearKn": float(r.get("maxShearKn") or 0.0),
-            "omega": float(r.get("maxShearKn") or 0.0) / values["designShearKn"],
-        }
-        for r in runs
-    ]
+    """The overstrength Ω of every pushover: its peak base shear over the design shear."""
+    rows = overstrength_rows(ctx, values, "designShearKn")
+    least = min(rows, key=lambda r: r["overstrengthOmega"])
     return result(
-        summary={"meanOverstrength": sum(r["omega"] for r in rows) / len(rows)},
-        tables=[
-            table(
-                "Pushover overstrength factor Ω",
-                [("case", "Case"), ("peakShearKn", "V_max", "kN"), ("omega", "Ω")],
-                rows,
-            )
-        ],
-        notes=["Ω = V_max / V_design reflects material overstrength and internal redundancy."],
+        summary={
+            "case": least["case"],
+            "overstrength": least["overstrengthOmega"],
+            "meanOverstrength": sum(r["overstrengthOmega"] for r in rows) / len(rows),
+        },
+        tables=[table("Overstrength Ω", OVERSTRENGTH_COLUMNS, rows)],
+        notes=["Ω = V max / V design. The least of the directions governs."],
+        problems=warnings(pushover_runs(ctx, values["case"])),
     )
 
 
@@ -898,36 +989,44 @@ def overstrength_factor(ctx: FeatureContext, values: dict[str, Any]) -> dict[str
     fields=[
         number("mcerSpectralG", "MCE spectral acceleration SMT", 0.90, unit="g", min=0.05),
         number("collapseSaG", "Estimated collapse Sa(T1)", 1.65, unit="g", min=0.05),
+        number("minMargin", "Least acceptable margin", 1.5, min=1.0),
     ],
     requires_project=True,
 )
 def collapse_margin(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Estimate Collapse Margin Ratio (CMR) against MCE ground motion intensity."""
-    require_results(ctx)
+    """The ratio of a collapse intensity to the largest earthquake considered."""
     cmr = values["collapseSaG"] / values["mcerSpectralG"]
+    ok = cmr >= values["minMargin"]
     rows = [
         {
             "mcerSaG": values["mcerSpectralG"],
             "collapseSaG": values["collapseSaG"],
             "cmr": cmr,
-            "acceptable": cmr >= 1.5,
+            "limit": values["minMargin"],
+            "acceptable": ok,
         }
     ]
     return result(
-        summary={"collapseMarginRatio": cmr, "acceptable": cmr >= 1.5},
+        summary={"collapseMarginRatio": cmr, "acceptable": ok},
         tables=[
             table(
-                "Global Collapse Margin Ratio (CMR)",
+                "Collapse margin ratio",
                 [
                     ("mcerSaG", "MCE Sa", "g"),
                     ("collapseSaG", "Collapse Sa", "g"),
-                    ("cmr", "CMR"),
-                    ("acceptable", ">= 1.5"),
+                    ("cmr", "Margin"),
+                    ("limit", "At least"),
+                    ("acceptable", "OK"),
                 ],
                 rows,
             )
         ],
-        notes=["CMR = Sa_collapse(T1) / S_MT(T1)."],
+        notes=[
+            (
+                "All values are entered here, none is read from the results: a collapse intensity "
+                "needs incremental dynamic analyses, which a pushover does not give."
+            )
+        ],
     )
 
 
@@ -939,23 +1038,32 @@ def collapse_margin(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     requires_project=True,
 )
 def nonlinear_report(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compile nonlinear assumptions, convergence status, and pushover metrics to Markdown."""
-    out_dir, model_path = require_results(ctx)
-    manifest = load_manifest(out_dir)
-    runs = acceptance.pushover_results(out_dir, model_path)
+    """Write the convergence of every case and the pushover results to Markdown."""
+    log = _log_rows(ctx)
+    runs = pushover_runs(ctx)
+    rows = target_rows(runs)
     lines = [
-        "# Nonlinear Analysis Report",
+        "# Nonlinear analysis",
         "",
-        f"- Total result cases: {len(manifest.get('cases', []))}",
-        f"- Pushover cases: {len(runs)}",
+        "## Pushover",
+        "",
+        *markdown(TARGET_COLUMNS, rows),
+        "",
+        *(f"- {w}" for w in warnings(runs)),
+        "",
+        "## Convergence",
+        "",
+        *markdown(LOG_COLUMNS, log),
     ]
     path = export_fem_file(ctx, "nonlinear-report.md", "\n".join(lines) + "\n")
-    rows = [
-        {"item": "Manifest cases", "value": len(manifest.get("cases", []))},
-        {"item": "Pushover runs", "value": len(runs)},
-    ]
     return result(
-        summary={"reportPath": str(path), "pushoverRuns": len(runs)},
-        tables=[table("Nonlinear report summary", [("item", "Item"), ("value", "Count")], rows)],
+        summary={
+            "reportPath": str(path),
+            "pushoverRuns": len(runs),
+            "cases": len(log),
+            "earlyStops": sum(1 for r in log if r["earlyStop"]),
+        },
+        tables=[table("Pushovers", TARGET_COLUMNS, rows)],
         notes=[f"Nonlinear report exported to {path}"],
+        problems=warnings(runs),
     )
