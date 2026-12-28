@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 
+from saengine.codes.report_clauses import in_force
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -42,7 +43,6 @@ from saengine.features.fem_capacity import (
 )
 from saengine.features.fem_common import export_fem_file, format_json
 from saengine.fem import pushover_target
-from saengine.report.clauses import in_force
 
 METHOD_NAMES = {
     "coefficient": "Displacement coefficients",

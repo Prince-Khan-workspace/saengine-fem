@@ -76,9 +76,9 @@ def _bound(values: dict[str, Any], key: str) -> float | None:
 )
 def record_search(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """The suite picked from the user's flatfile."""
+    from saengine.codes.report_clauses import in_force
     from saengine.fem import record_search as rs
-    from saengine.fem import records
-    from saengine.report.clauses import in_force
+    from saengine.structural import records
 
     name = str(values.get("flatfile") or "").strip()
     if not name:

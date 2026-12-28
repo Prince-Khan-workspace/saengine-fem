@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from saengine.codes import context as code_context
+from saengine.codes.report_clauses import in_force
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -37,16 +38,9 @@ from saengine.features.fem_common import (
     require_results,
     results_dir,
 )
-from saengine.fem import (
-    floor_spectra as fem_floor_spectra,
-)
-from saengine.fem import (
-    loads,
-    result_tables,
-    second_order,
-    seismic_design,
-)
-from saengine.report.clauses import in_force
+from saengine.fem import result_tables
+from saengine.structural import floor_spectra as fem_floor_spectra
+from saengine.structural import loads, second_order, seismic_design
 
 G = 9.80665
 
@@ -92,7 +86,7 @@ class _Modal:
 
 
 def _modal(ctx: FeatureContext) -> _Modal:
-    from saengine.fem.story_response import load_cached
+    from saengine.structural.results import load_cached
 
     out_dir, model_path = require_results(ctx)
     manifest = json.loads((Path(out_dir) / "manifest.json").read_text(encoding="utf-8"))

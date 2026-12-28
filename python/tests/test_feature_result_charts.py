@@ -180,7 +180,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(result_tables, "table_index", lambda *_: {"results": index})
     monkeypatch.setattr(result_tables, "result_table", read)
     monkeypatch.setattr(story_response, "story_response", lambda *_: _response())
-    monkeypatch.setattr(story_response, "load_cached", lambda *_: _Shaken())
+    monkeypatch.setattr("saengine.structural.results.load_cached", lambda *_: _Shaken())
     for module in (fem_charts_time_series, fem_dynamics):
         monkeypatch.setattr(module, "point_name", lambda _ctx, node: f"node {node}")
     ground = np.column_stack([[0.4, 0.8, -0.2, 0.0], [0.0] * 4, [0.0] * 4])
@@ -450,7 +450,7 @@ def test_the_peak_time_is_of_the_direction_named(
             y = [0.0, 0.0, 2.9e-3, 0.0]
             return np.column_stack([[0.0, 3e-3, 2e-3, 0.0], y, *[[0.0] * 4] * 4])
 
-    monkeypatch.setattr(story_response, "load_cached", lambda *_: Paired())
+    monkeypatch.setattr("saengine.structural.results.load_cached", lambda *_: Paired())
     peaks = run("femDynamics.timeHistoryPlots", project)["summary"]
     assert (peaks["direction"], peaks["peakMm"], peaks["atTimeS"]) == ("X", 3.0, 1.0)
 

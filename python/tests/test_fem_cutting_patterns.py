@@ -23,7 +23,7 @@ import pytest
 from saengine.codes import context as code_context
 from saengine.codes import registry
 from saengine.fem import cutting_patterns as cp
-from saengine.fem import form_finding as ff
+from saengine.structural import form_finding as ff
 
 
 def _using(pack_id: str):

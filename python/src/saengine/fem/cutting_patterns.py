@@ -150,7 +150,7 @@ def panels(
     warp: float | None = None,
     fill: float | None = None,
 ) -> tuple[list[Panel], list[str]]:
-    """The found form ``net`` (:class:`saengine.fem.form_finding.Net`) cut into panels for a
+    """The found form ``net`` (:class:`saengine.structural.form_finding.Net`) cut into panels for a
     roll of ``fabric_width`` [mm] by the pack's cutting ``rule``; ``warp``, ``fill``: the
     fabric's compensations (shares) when known, else the pack's."""
     ew = float(rule.compensationWarp if warp is None else warp)

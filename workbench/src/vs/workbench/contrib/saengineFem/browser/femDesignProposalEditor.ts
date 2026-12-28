@@ -71,7 +71,7 @@ interface IWaitStep extends IDesignWaitStep {
 
 /**
  * Design Reinforcement: the bars proposed for each object type from the steel its members
- * require (the backend's `saengine.design.proposal`), current against proposed, with the member
+ * require (the backend's `saengine.fem.proposal`), current against proposed, with the member
  * that governs and those over-designed. The engineer picks the rows (and whether members keep
  * sharing their types) and applies them: one undoable edit of 04 Objects (and 06 BIM when types
  * are split), saved, then the design checks run again for the before/after counts.

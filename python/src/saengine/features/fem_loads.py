@@ -6,6 +6,7 @@ import math
 from collections.abc import Callable
 from typing import Any
 
+from saengine.codes.report_clauses import in_force
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -30,11 +31,11 @@ from saengine.features.fem_common import (
     seismic_site,
     wind_site,
 )
-from saengine.fem import combinations as fem_combos
-from saengine.fem import loads as fem_loads
-from saengine.fem import notional_loads as fem_notional
-from saengine.fem import result_tables, snow_load, thermal
-from saengine.report.clauses import in_force
+from saengine.fem import result_tables
+from saengine.structural import combinations as fem_combos
+from saengine.structural import loads as fem_loads
+from saengine.structural import notional_loads as fem_notional
+from saengine.structural import snow_load, thermal
 
 #: The member force components of the result tables, with their units.
 FORCES = {"P": "kN", "V2": "kN", "V3": "kN", "T": "kN·m", "M2": "kN·m", "M3": "kN·m"}
@@ -135,7 +136,7 @@ def applied_resultants(model: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """The total load of each pattern in global axes [kN]: ``nodal`` and ``member`` (X, Y, Z;
     a member load is its intensity times the loaded length, turned from the member's axes) and
     ``up`` / ``side`` (the sums of the upward and the sideways parts of the single loads)."""
-    from saengine.fem.display import _elements
+    from saengine.structural.results import _elements
 
     offsets = {e["id"]: e.get("joint_offsets") for e in model.get("elements", [])}
     nodes = {n["id"]: n["coords"] for n in model.get("nodes", [])}
@@ -539,7 +540,7 @@ def combinations(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
                 rows,
             )
         ],
-        notes=["Generated via saengine.fem.combinations under the active code pack."],
+        notes=["Generated via saengine.structural.combinations under the active code pack."],
     )
 
 

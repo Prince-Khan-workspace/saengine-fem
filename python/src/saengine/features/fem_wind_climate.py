@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from saengine.codes.report_clauses import in_force
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -22,10 +23,9 @@ from saengine.features.fem_common import (
     parse_numbers,
     wind_site,
 )
-from saengine.fem import loads
 from saengine.fem.cfd_wind import loads as cfd_loads
 from saengine.fem.cfd_wind import service as cfd_service
-from saengine.report.clauses import in_force
+from saengine.structural import loads
 
 
 def _return_period_factor(return_period_years: float) -> float:

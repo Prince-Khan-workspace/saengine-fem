@@ -178,7 +178,7 @@ export interface IDesignProposalReassign {
 	readonly apply?: boolean;
 }
 
-/** Content of the `saengine.design.proposal` result (and the `proposal` argument of apply). */
+/** Content of the `saengine.fem.proposal` result (and the `proposal` argument of apply). */
 export interface IFemDesignProposal {
 	readonly mode?: DesignProposalMode;
 	readonly types: readonly IDesignProposalType[];

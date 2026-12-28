@@ -8,7 +8,8 @@ import math
 from collections import Counter
 from typing import Any
 
-from saengine.design import bars, cost_optimisation
+from saengine.codes.report_clauses import in_force
+from saengine.design import bars
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -41,7 +42,7 @@ from saengine.features.fem_loads import (
     station_forces,
     unread_combinations,
 )
-from saengine.report.clauses import in_force
+from saengine.fem import cost_optimisation
 
 #: Object types Lock Members keeps as they are; Iterate Sizes leaves them out.
 LOCKED_FILE = "locked-types.json"
@@ -519,7 +520,7 @@ def curtailment(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Where the extra bars of a beam can stop: the points at which the moment envelope of the
     design combinations falls to the share the continuing bars carry, and the extension the
     code pack asks beyond them."""
-    from saengine.drawings import detailing
+    from saengine.design import detailing
 
     beam = values["beamId"].strip()
     if not beam:

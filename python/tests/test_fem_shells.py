@@ -11,10 +11,10 @@ import numpy as np
 import pytest
 
 from saengine.fem.derive import derive_fem
-from saengine.fem.end_zones import element_offsets
 from saengine.library import FloorPlan, ObjectLibrary, default_floor_plan, default_material_library
 from saengine.library.bim import Additions, WallOpening, generate
 from saengine.library.settings import default_project_settings, partition_case
+from saengine.structural.end_zones import element_offsets
 
 G = 9.80665
 RHO = 2400.0  # kg/m³, concrete C24.1
@@ -127,7 +127,7 @@ def settings(**analysis: object):
 
 def total(project: dict, case: str) -> np.ndarray:
     """Total applied force of a pattern, element loads turned back to global axes."""
-    from saengine.fem.derive import local_axes
+    from saengine.structural.model_basics import local_axes
 
     coords = {n["id"]: np.array(n["coords"]) for n in project["nodes"]}
     elements = {e["id"]: e for e in project["elements"]}
@@ -135,7 +135,7 @@ def total(project: dict, case: str) -> np.ndarray:
     result = sum((np.array(n["forces"][:3]) for n in pattern["nodal_loads"]), np.zeros(3))
     for load in pattern["element_loads"]:
         a, b = (coords[n] for n in elements[load["element_id"]]["nodes"])
-        # Element loads act on the flexible length (rigid end zones, saengine.fem.end_zones).
+        # Element loads act on the flexible length (rigid end zones, saengine.structural.end_zones).
         span = np.linalg.norm(b - a) - sum(element_offsets(elements[load["element_id"]]))
         x, y, z = local_axes(a, b)
         result = result + (load["wx"] * x + load["wy"] * y + load["wz"] * z) * span

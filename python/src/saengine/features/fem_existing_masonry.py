@@ -99,8 +99,8 @@ def _not_covered(error: Exception) -> FeatureInputError:
 )
 def masonry_pier_assessment(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """One masonry pier entered by hand."""
+    from saengine.codes.report_clauses import in_force
     from saengine.fem import existing_masonry as em
-    from saengine.report.clauses import in_force
 
     ties = int(values.get("ties") or 0)
     pier = em.Pier(
@@ -221,9 +221,9 @@ def masonry_pier_assessment(ctx: FeatureContext, values: dict[str, Any]) -> dict
 )
 def masonry_walls_assessment(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Every masonry pier of the run's design."""
+    from saengine.codes.report_clauses import in_force
     from saengine.features import design_results
     from saengine.fem import existing_masonry as em
-    from saengine.report.clauses import in_force
 
     found = design_results.members(ctx)
     walls = [

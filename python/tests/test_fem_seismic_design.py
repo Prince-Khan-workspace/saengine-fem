@@ -1,4 +1,4 @@
-"""Seismic design from the response spectrum (saengine.fem.seismic_design), checked by hand."""
+"""Seismic design from the response spectrum (saengine.structural.seismic_design), checked by hand."""
 
 from __future__ import annotations
 
@@ -11,8 +11,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from saengine.fem import seismic_design as sd
-from saengine.fem.combinations import (
+from saengine.library.settings import LoadCombination, default_project_settings
+from saengine.structural import seismic_design as sd
+from saengine.structural.combinations import (
     DesignCombination,
     combination_factors,
     design_combinations,
@@ -20,7 +21,6 @@ from saengine.fem.combinations import (
     sign_patterns,
     variants,
 )
-from saengine.library.settings import LoadCombination, default_project_settings
 
 # ─────────────────────────────── code values ───────────────────────────────
 
@@ -245,7 +245,9 @@ def test_design_demands_expand_the_rs_combinations_into_sign_patterns(monkeypatc
         displacement=lambda n: {"RX": np.array([0.01, 0, 0, 0, 0, 0])},
     )
     monkeypatch.setattr(sd, "load_seismic_forces", lambda out: fake)
-    monkeypatch.setattr("saengine.fem.display._elements", lambda project: [SimpleNamespace(id=7)])
+    monkeypatch.setattr(
+        "saengine.structural.results._elements", lambda project: [SimpleNamespace(id=7)]
+    )
     project = {"nodes": [{"id": 3, "coords": [0, 0, 3]}]}
     extra: dict = {}
     names, pieces, notes, _ = sd.design_demands(project, "out", settings, extra, summary, base)
@@ -605,8 +607,8 @@ def test_bay_scale_and_modal_forces_balance_the_base_shear(bay) -> None:
 
 
 def test_bay_column_envelope_and_combination_results(bay) -> None:
-    from saengine.fem.combinations import combination_results
-    from saengine.fem.display import _elements
+    from saengine.structural.combinations import combination_results
+    from saengine.structural.results import _elements
 
     d, model, out, settings, summary = bay
     forces = sd.load_seismic_forces(out)

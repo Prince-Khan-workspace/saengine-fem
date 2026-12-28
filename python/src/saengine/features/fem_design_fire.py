@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from saengine.codes.report_clauses import in_force
 from saengine.design import fire_resistance
 from saengine.design.steel import fire as steel_fire
 from saengine.features import (
@@ -16,7 +17,6 @@ from saengine.features import (
     table,
 )
 from saengine.features.fem_common import export_fem_file, load_settings, steel_defaults
-from saengine.report.clauses import in_force
 
 
 def _iso_temp(t_min: float) -> float:

@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from saengine.codes.report_clauses import in_force
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -30,14 +31,8 @@ from saengine.features.fem_common import (
     optional_osmodel,
     require_results,
 )
-from saengine.fem import (
-    buckling,
-    loads,
-    notional_loads,
-    results_check,
-    second_order,
-)
-from saengine.report.clauses import in_force
+from saengine.fem import buckling, results_check
+from saengine.structural import loads, notional_loads, second_order
 
 
 @feature(

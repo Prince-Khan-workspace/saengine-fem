@@ -147,8 +147,8 @@ def _r(value: Any, digits: int = 2) -> Any:
     "against their safe working load.",
 )
 def shoring_reshoring(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
+    from saengine.codes.report_clauses import in_force
     from saengine.fem import shoring
-    from saengine.report.clauses import in_force
 
     floors = int(values.get("floors") or 0) or _floors_of(ctx) or 6
     settings = load_settings(ctx)

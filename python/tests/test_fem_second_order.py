@@ -1,5 +1,5 @@
 """Elastic second-order (P-Delta) analysis and cracked-section stiffness
-(:mod:`saengine.fem.second_order`), checked against hand calculations."""
+(:mod:`saengine.structural.second_order`), checked against hand calculations."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from saengine.codes.context import cracked_factors
-from saengine.fem.second_order import (
+from saengine.structural.second_order import (
     SecondOrderOptions,
     apply_second_order,
     drift_amplification,
@@ -254,8 +254,8 @@ def test_cracked_for_lateral_keeps_the_gross_model_for_gravity() -> None:
 
 def test_cracked_for_lateral_covers_the_eccentric_and_wind_torsion_cases() -> None:
     from saengine.fem.derive import ECCENTRIC_CASES
-    from saengine.fem.loads import WIND_TORSION_CASES
-    from saengine.fem.second_order import CRACKED_LATERAL_CASES
+    from saengine.structural.loads import WIND_TORSION_CASES
+    from saengine.structural.second_order import CRACKED_LATERAL_CASES
 
     # Every lateral case the model can contain takes the cracked sections (found by the
     # PyNite/CalculiX cross-check: EXP..EYN were solved on gross sections).
@@ -275,7 +275,7 @@ def test_cracked_for_lateral_covers_the_eccentric_and_wind_torsion_cases() -> No
 
 @pytest.mark.parametrize("pdelta", [False, True])
 def test_cracked_for_all_keeps_the_temperature_case_gross(pdelta: bool) -> None:
-    # The T case's equivalent loads come from the gross E I (fem/thermal.py): with every case
+    # The T case's equivalent loads come from the gross E I (structural/thermal.py): with every case
     # cracked it must still run on the gross sections, or a tip moment M would rotate the
     # cantilever M L / (0.70 E I) instead of M L / (E I).
     project = cantilever(1e5, 1)
@@ -354,7 +354,7 @@ def _modal_cantilever(options: SecondOrderOptions) -> tuple[dict[str, Any], floa
 def test_modal_forces_are_solved_on_the_modal_stiffness(options: SecondOrderOptions) -> None:
     """A static case loaded with ω²·M·φ of a mode must return φ: on the preloaded, cracked
     stiffness the mode was found on (the response spectrum's member forces)."""
-    from saengine.fem.seismic_design import modal_force_model
+    from saengine.structural.seismic_design import modal_force_model
 
     o, omega, phi = _modal_cantilever(options)
     spectra = {
@@ -375,7 +375,7 @@ def test_modal_forces_are_solved_on_the_modal_stiffness(options: SecondOrderOpti
 
 
 def test_match_modal_stiffness_without_second_order_changes_nothing() -> None:
-    from saengine.fem.seismic_design import modal_force_model
+    from saengine.structural.seismic_design import modal_force_model
 
     o, omega, phi = _modal_cantilever(SecondOrderOptions(stiffness="aci"))
     spectra = {
@@ -586,7 +586,7 @@ def test_options_from_settings_defaults() -> None:
 def test_derived_building_with_p_delta_and_cracked_sections(tmp_path: Path) -> None:
     """The two-bay, three-storey frame of the staged tests (shell slabs off), derived, then
     P-Delta and cracked: every case runs; the drift amplification is small for a low frame."""
-    from saengine.fem.combinations import combination_results
+    from saengine.structural.combinations import combination_results
     from tests.test_fem_staged import derivation, settings
 
     d = derivation(sequence=True, stiffness="gross")  # a gross first-order derivation

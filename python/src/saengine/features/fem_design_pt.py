@@ -47,9 +47,9 @@ def _designs(
 ) -> tuple[list[dict[str, Any]], list[str], Any]:
     """The designs of the tendon groups (all, or those of ``which``: a group or slab id) and
     their notes, under the project's code pack; and the pack's prestress limits."""
+    from saengine.codes.report_clauses import in_force
     from saengine.design import check as design_check
     from saengine.design import prestress
-    from saengine.report.clauses import in_force
 
     bim = load_bim(ctx)
     if bim is None:
@@ -435,10 +435,10 @@ def tendon_layout(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
 )
 def propose_tendon_layout_feature(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Automatic PT tendon layout proposal for a slab, optionally written to 06 BIM/bim.json."""
+    from saengine.codes.report_clauses import in_force
     from saengine.design import check as design_check
     from saengine.design import prestress
     from saengine.library.bim import AreaElement, SlabElement
-    from saengine.report.clauses import in_force
 
     bim = load_bim(ctx)
     if bim is None:

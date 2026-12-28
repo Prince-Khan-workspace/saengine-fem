@@ -5,7 +5,7 @@
 
 /*
  * Alpha 9 L6: the finite element (CBFEM) check of a steel member's end connection
- * (`saengine.design.connection_fe.check_member_joint`): plain data and the Properties panel's
+ * (`saengine.fem.connection_fe.check_member_joint`): plain data and the Properties panel's
  * items built from it, no DOM.
  */
 

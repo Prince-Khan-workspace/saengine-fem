@@ -30,7 +30,7 @@ from saengine.features import (
     text,
 )
 from saengine.features.fem_common import export_fem_file, require_results
-from saengine.fem import seismic_design
+from saengine.structural import seismic_design
 
 #: The member forces and their units, in the member axes.
 UNITS = {"P": "kN", "V2": "kN", "V3": "kN", "T": "kN·m", "M2": "kN·m", "M3": "kN·m"}

@@ -23,7 +23,7 @@ Every floor at every stage is checked under the pack's factored combinations of 
 it carries (slab, forms) and the construction live load, against its strength at its age: the
 28-day factored load it can carry in flexure scales as (1 - k q / r) / (1 - k q) (stress block,
 q = ρ fy / f'c the slab's mechanical reinforcement ratio) and in shear as r^e, with r = f'c(t) /
-f'c by the pack's strength gain (:func:`saengine.fem.concrete_time.strength_share`); the shores'
+f'c by the pack's strength gain (:func:`saengine.structural.concrete_time.strength_share`); the shores'
 loads (unfactored, per shore from its tributary area) against their safe working load; a shore
 in tension (separating) is flagged.
 
@@ -41,7 +41,7 @@ from typing import Any
 
 import numpy as np
 
-from saengine.fem import concrete_time
+from saengine.structural import concrete_time
 
 DEAD, LIVE = 0, 1
 

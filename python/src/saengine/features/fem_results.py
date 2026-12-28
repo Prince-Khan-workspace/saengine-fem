@@ -37,8 +37,9 @@ from saengine.features.fem_common import (
     require_results,
 )
 from saengine.features.table_results import ResultTable
-from saengine.fem import display, member_detail, result_tables, seismic_design
-from saengine.fem.combinations import DesignCombination, evaluate
+from saengine.fem import display, member_detail, result_tables
+from saengine.structural import seismic_design
+from saengine.structural.combinations import DesignCombination, evaluate
 
 #: The section forces and their units, in the order of the result tables.
 FORCES = {"P": "kN", "V2": "kN", "V3": "kN", "T": "kN·m", "M2": "kN·m", "M3": "kN·m"}

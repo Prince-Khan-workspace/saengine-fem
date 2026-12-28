@@ -471,7 +471,7 @@ CommandsRegistry.registerCommand('saengine.report.createTemplate', async (access
 });
 
 /**
- * The calculation worksheets (`saengine.report.worksheets`): `{method, params}` with method one
+ * The calculation worksheets (`saengine.design.worksheets`): `{method, params}` with method one
  * of `worksheets/kinds`, `worksheets/calculate`, `worksheets/list`, `worksheets/create`.
  * Internal: the worksheet editor and commands call it by id.
  */
