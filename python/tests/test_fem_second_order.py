@@ -275,7 +275,7 @@ def test_cracked_for_lateral_covers_the_eccentric_and_wind_torsion_cases() -> No
 
 @pytest.mark.parametrize("pdelta", [False, True])
 def test_cracked_for_all_keeps_the_temperature_case_gross(pdelta: bool) -> None:
-    # The T case's equivalent loads come from the gross E I (fem/thermal.py): with every case
+    # The T case's equivalent loads come from the gross E I (structural/thermal.py): with every case
     # cracked it must still run on the gross sections, or a tip moment M would rotate the
     # cantilever M L / (0.70 E I) instead of M L / (E I).
     project = cantilever(1e5, 1)
