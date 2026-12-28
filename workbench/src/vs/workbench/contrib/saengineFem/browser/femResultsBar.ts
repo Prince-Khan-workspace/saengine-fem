@@ -2103,6 +2103,9 @@ export class FemResultsBar extends Disposable {
 				this.ptStatus.set(key, localize('femPt.savingSettings', "Updating PT loss settings..."));
 				this.host.changed();
 				try {
+					// The engine changes the file as it is now: what is saved meanwhile is not overwritten.
+					const file = joinPath(root, '02 Project Settings', 'project-settings.json');
+					const from = await this.fileService.stat(file);
 					const res = await this.commandService.executeCommand<IFemPtUpdateSettingsResult>(FEM_PT_UPDATE_SETTINGS_COMMAND, {
 						projectPath: resource.fsPath,
 						lossMethod,
@@ -2113,7 +2116,7 @@ export class FemResultsBar extends Disposable {
 					if (res?.error || !res?.settingsText) {
 						this.ptStatus.set(key, res?.error ?? localize('femPt.settingsFailed', "Could not update PT settings."));
 					} else {
-						await this.fileService.writeFile(joinPath(root, '02 Project Settings', 'project-settings.json'), VSBuffer.fromString(res.settingsText));
+						await this.fileService.writeFile(file, VSBuffer.fromString(res.settingsText), { mtime: from.mtime, etag: from.etag });
 						this.ptStatus.set(key, localize('femPt.settingsSaved', "PT loss settings saved; refreshing checks..."));
 					}
 				} catch (error) {
@@ -2291,6 +2294,8 @@ export class FemResultsBar extends Disposable {
 					this.ptStatus.set(key, localize('femPt.writing', "Writing tendon groups to building model..."));
 					this.host.changed();
 					try {
+						const file = joinPath(root, '06 BIM', 'bim.json');
+						const from = await this.fileService.stat(file);
 						const res = await this.commandService.executeCommand<IFemPtApplyResult>(FEM_PT_APPLY_LAYOUT_COMMAND, {
 							projectPath: resource.fsPath,
 							slabId: element.id,
@@ -2300,7 +2305,7 @@ export class FemResultsBar extends Disposable {
 						if (res?.error || !res?.bimText) {
 							this.ptStatus.set(key, res?.error ?? localize('femPt.writeFailed', "Could not write tendons."));
 						} else {
-							await this.fileService.writeFile(joinPath(root, '06 BIM', 'bim.json'), VSBuffer.fromString(res.bimText));
+							await this.fileService.writeFile(file, VSBuffer.fromString(res.bimText), { mtime: from.mtime, etag: from.etag });
 							this.ptStatus.set(key, localize('femPt.wrote', "Wrote {0} tendon groups to 6 BIM; refreshing PT checks...", res.count ?? proposal.tendons!.length));
 						}
 					} catch (error) {

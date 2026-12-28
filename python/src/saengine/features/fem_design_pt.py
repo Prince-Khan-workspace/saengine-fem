@@ -25,6 +25,7 @@ from saengine.features import (
     checkbox,
     feature,
     number,
+    part_files,
     result,
     select,
     table,
@@ -474,8 +475,9 @@ def propose_tendon_layout_feature(ctx: FeatureContext, values: dict[str, Any]) -
     if bool(values.get("apply")) and ctx.root is not None:
         updated = prestress.apply_tendon_layout(bim, slab_id, proposal.tendons)
         data = updated.model_dump(mode="json", by_alias=True, exclude_none=True)
-        (ctx.root / "06 BIM/bim.json").write_text(
-            json.dumps(data, indent="\t", ensure_ascii=False) + "\n", encoding="utf-8"
+        part_files.write(
+            ctx.root,
+            {"06 BIM/bim.json": json.dumps(data, indent="\t", ensure_ascii=False) + "\n"},
         )
         written = True
     payload = proposal.to_dict()
