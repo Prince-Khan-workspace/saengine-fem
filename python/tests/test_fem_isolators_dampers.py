@@ -1,6 +1,6 @@
 """Alpha 9 P6: isolator kinds, property modification factors, the single-level isolation
 procedure (ASCE 7-22 Chapter 17, EN 1998-1 Section 10 in their packs), the supplemental dampers
-(ASCE 7-22 Chapter 18) and the devices of the nonlinear time history (saengine.fem.isolation,
+(ASCE 7-22 Chapter 18) and the devices of the nonlinear time history (saengine.structural.isolation,
 isolation_single_level, dampers, device_response). Written in alpha 9; run in the test pass."""
 
 from __future__ import annotations
@@ -14,15 +14,15 @@ import pytest
 from saengine.codes import context as code_context
 from saengine.codes import registry
 from saengine.fem import dampers as fd
-from saengine.fem import isolation as iso
-from saengine.fem import isolation_single_level as single
-from saengine.fem import spectral_hazard as sh
 from saengine.library import ObjectLibrary
 from saengine.library.objects import (
     IsolatorPropertyModification,
     SeismicIsolator,
     SupplementalDamper,
 )
+from saengine.structural import isolation as iso
+from saengine.structural import isolation_single_level as single
+from saengine.structural import spectral_hazard as sh
 
 G = 9.80665
 

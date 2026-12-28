@@ -116,7 +116,7 @@ def add_member(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
                 rows,
             )
         ],
-        notes=["Local axes follow saengine.fem.derive.local_axes convention."],
+        notes=["Local axes follow saengine.structural.model_basics.local_axes convention."],
     )
 
 

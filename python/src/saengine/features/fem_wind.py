@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from saengine.codes.report_clauses import in_force
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -26,14 +27,8 @@ from saengine.features.fem_common import (
     require_results,
     wind_site,
 )
-from saengine.fem import (
-    gust_response,
-    loads,
-    local_pressures,
-    peak_velocity_pressure,
-    wind_comfort,
-)
-from saengine.report.clauses import in_force
+from saengine.fem import gust_response, local_pressures, wind_comfort
+from saengine.structural import loads, peak_velocity_pressure
 
 
 @feature(

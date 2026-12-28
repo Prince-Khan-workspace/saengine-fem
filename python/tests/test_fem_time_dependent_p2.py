@@ -1,6 +1,6 @@
 """Alpha 9 P2: creep and shrinkage models chosen by the code pack, the age-adjusted analysis,
 walls and cores, pre-sets, and the creep and shrinkage forces case CS (saengine.fem.staged,
-saengine.fem.concrete_time).
+saengine.structural.concrete_time).
 
 The hand values below re-derive each model from its printed equations (ACI 209R-92 Eqs 2-8,
 2-10 with the Sec 2.5 factors; EN 1992-1-1 Annex B Eqs B.1-B.8 and Eqs 3.8-3.13)."""
@@ -17,9 +17,9 @@ import numpy as np
 import pytest
 
 from saengine.codes import context, registry
-from saengine.fem import concrete_time as ct
 from saengine.fem import staged
 from saengine.library.settings import TimeDependent
+from saengine.structural import concrete_time as ct
 
 
 def _pack(pack_id: str):
@@ -311,9 +311,9 @@ def test_forces_case_loads_are_self_equilibrated() -> None:
 
 
 def test_combinations_with_cs_and_add_backs() -> None:
-    from saengine.fem.combinations import combination_factors
-    from saengine.fem.thermal import end_force_corrections, shell_force_corrections
     from saengine.library.settings import strength_combinations
+    from saengine.structural.combinations import combination_factors
+    from saengine.structural.thermal import end_force_corrections, shell_force_corrections
 
     with _pack("bnbc2020"):
         plain = strength_combinations()

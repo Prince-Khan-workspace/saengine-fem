@@ -11,8 +11,8 @@ import { formatNumber } from '../../../services/saengineProject/common/formattin
 
 /*
  * The seismic design from the response spectrum and the second-order analysis of a run: desktop
- * commands of the Python backend (`saengine.fem.seismic_design.seismic_design`,
- * `saengine.fem.second_order.drift_amplification`), each taking `{outDir, projectPath}`. Until
+ * commands of the Python backend (`saengine.structural.seismic_design.seismic_design`,
+ * `saengine.structural.second_order.drift_amplification`), each taking `{outDir, projectPath}`. Until
  * they are registered, or when they return null (the project does not use them), the results
  * view says nothing of them.
  */
@@ -92,7 +92,7 @@ export interface IFemTorsionCheck {
 	readonly extreme?: boolean | null;
 }
 
-/** One tower above the podium, checked on its own (`saengine.fem.towers`). */
+/** One tower above the podium, checked on its own (`saengine.structural.towers`). */
 export interface IFemTowerCheck {
 	readonly id: string;
 	readonly name: string;

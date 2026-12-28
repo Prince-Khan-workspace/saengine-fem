@@ -1,5 +1,5 @@
 """Storey response, member detail and table export of the FEM results (saengine.fem.story_response,
-saengine.fem.member_detail, saengine.fem.table_export)."""
+saengine.fem.member_detail, saengine.structural.table_export)."""
 
 from __future__ import annotations
 
@@ -16,16 +16,11 @@ from test_fem_derive import OBJECTS, PLAN, SETTINGS
 
 from saengine.fem import member_detail
 from saengine.fem.derive import derive_fem
-from saengine.fem.story_response import (
-    _overturning,
-    _shears,
-    _storey_loads,
-    storey_levels,
-    story_response,
-)
-from saengine.fem.table_export import sheet_name, write_xlsx
+from saengine.fem.story_response import _overturning, storey_levels, story_response
 from saengine.library import default_material_library
 from saengine.library.bim import generate
+from saengine.structural.storey_forces import _shears, _storey_loads
+from saengine.structural.table_export import sheet_name, write_xlsx
 
 # ─────────────────────────────── pure helpers ───────────────────────────────
 
@@ -81,7 +76,7 @@ def test_demand_points_keep_what_matters_per_combination() -> None:
 def test_column_interaction_is_worked_out_once_per_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from saengine.design import rc, required
+    from saengine.design import rc
 
     out = tmp_path / "08 FEM" / "model.results"
     out.mkdir(parents=True)
@@ -134,7 +129,7 @@ def test_column_interaction_is_worked_out_once_per_run(
 
         return Gathered()
 
-    monkeypatch.setattr(required, "gather", gather)
+    monkeypatch.setattr("saengine.fem.design_gathering.gather", gather)
     monkeypatch.setattr(rc, "InteractionSurface", Surface)
     first = member_detail.column_interaction(out, model, "C1")
     column = first["columns"]["C1"]
@@ -253,7 +248,7 @@ def test_storey_response_of_a_one_storey_bay(solved: tuple[Path, Path, dict]) ->
 
 
 def test_spectrum_charts_share_the_design_drift_and_scale(solved: tuple[Path, Path, dict]) -> None:
-    from saengine.fem import seismic_design as rs
+    from saengine.structural import seismic_design as rs
 
     out, model, project = solved
     response = story_response(out, model)
@@ -320,7 +315,7 @@ def test_member_forces_of_a_column(solved: tuple[Path, Path, dict]) -> None:
 
 
 def test_member_axes_put_a_beams_gravity_bending_in_m3() -> None:
-    from saengine.fem.derive import local_axes, member_axes, to_member_axes
+    from saengine.structural.model_basics import local_axes, member_axes, to_member_axes
 
     # A beam along X: the analysis gives it local z up (gravity bends it about local y, My).
     beam = np.array(local_axes(np.zeros(3), np.array([6.0, 0, 0])))
@@ -425,8 +420,8 @@ def test_tables_export_streams_to_a_workbook(
 
 
 def test_combination_labels_show_every_case() -> None:
-    from saengine.fem.combinations import combination_label
     from saengine.library.settings import LoadCombination
+    from saengine.structural.combinations import combination_label
 
     present = {"D", "SD", "L", "EX"}
     # The D factor applies to SD too: a name of factors is written out from them.

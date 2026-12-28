@@ -7,13 +7,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from saengine.fem.display import (
-    STATIONS,
-    _Element,
-    element_displacements,
-    element_section_forces,
-    node_section_forces,
-)
+from saengine.fem.display import element_displacements, node_section_forces
+from saengine.structural.results import STATIONS, _Element, element_section_forces
 
 L, EI, W = 6.0, 2.0e7, -10_000.0  # m, N·m², N/m (gravity, along local z)
 

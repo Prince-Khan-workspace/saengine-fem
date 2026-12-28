@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from saengine.codes.report_clauses import in_force
 from saengine.features import (
     FeatureContext,
     feature,
@@ -33,7 +34,6 @@ from saengine.features.fem_capacity import (
 )
 from saengine.features.fem_common import concrete_rebar_defaults, export_fem_file, format_json
 from saengine.fem import hinges
-from saengine.report.clauses import in_force
 
 MODEL_NOTE = (
     "Read from the fibre model of the pushover: a hinge is a member end with bars or steel."

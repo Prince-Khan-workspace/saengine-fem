@@ -22,8 +22,8 @@ import pytest
 from saengine.codes import tables
 from saengine.fem import acceptance
 from saengine.fem import nonlinear_history as nh
-from saengine.fem import records as rec
 from saengine.library.settings import NonlinearHistory, TimeHistory
+from saengine.structural import records as rec
 
 # ─────────────────────────────── the pack's values ───────────────────────────────
 

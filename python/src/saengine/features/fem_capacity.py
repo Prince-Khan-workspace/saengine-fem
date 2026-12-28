@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from saengine.codes.report_clauses import in_force
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -25,15 +26,8 @@ from saengine.features import (
     text,
 )
 from saengine.features.fem_common import export_fem_file, load_manifest, parse_pairs
-from saengine.fem import (
-    acceptance,
-    display,
-    hinges,
-    pushover_target,
-    second_order,
-    story_response,
-)
-from saengine.report.clauses import in_force
+from saengine.fem import acceptance, display, hinges, pushover_target, story_response
+from saengine.structural import second_order
 
 G = pushover_target.G
 CASE = text("case", "Pushover case", "", help="PX or PY. Empty: the first pushover of the run.")

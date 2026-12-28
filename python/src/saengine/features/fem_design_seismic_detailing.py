@@ -5,15 +5,16 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from saengine.codes.report_clauses import in_force
 from saengine.design import (
     capacity_design,
     curvature_ductility,
+    detailing,
     ductile_members,
     overstrength,
     seismic_detailing,
     walls,
 )
-from saengine.drawings import detailing
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -33,7 +34,6 @@ from saengine.features.fem_common import (
     load_objects,
     load_settings,
 )
-from saengine.report.clauses import in_force
 
 #: The fields of a combination row that are not load factors.
 _COMBINATION_TEXT = ("name", "clause")

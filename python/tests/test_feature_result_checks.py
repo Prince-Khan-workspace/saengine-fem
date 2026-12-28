@@ -13,8 +13,7 @@ from typing import Any
 import pytest
 
 from saengine import features
-from saengine.design import cost_optimisation
-from saengine.drawings import bbs, detailing
+from saengine.design import bbs, detailing
 from saengine.features import (
     fem_code,
     fem_common,
@@ -25,6 +24,7 @@ from saengine.features import (
     fem_loads,
     table_results,
 )
+from saengine.fem import cost_optimisation
 
 FORCES = ("P [kN]", "V2 [kN]", "V3 [kN]", "T [kN·m]", "M2 [kN·m]", "M3 [kN·m]")
 SIGNED = tuple(force + side for force in FORCES for side in (" min", " max"))
@@ -402,7 +402,7 @@ def test_results_of_an_older_model_are_not_shown_as_current(
 ) -> None:
     windows = ("femLoads.envelopes", "femServiceability.baseUplift", "femCode.forceEnvelopes")
     assert not any("model changed" in p for w in windows for p in _run(w)["problems"])
-    monkeypatch.setattr("saengine.fem.display.results_stale", lambda out, model: True)
+    monkeypatch.setattr("saengine.structural.results.results_stale", lambda out, model: True)
     monkeypatch.setattr(fem_common, "_judged", (None, False))
     for window in windows:
         assert any("model changed" in p for p in _run(window)["problems"]), window
@@ -493,7 +493,7 @@ def test_a_failure_below_the_threshold_and_a_rule_are_named(
     # The real reader also notes the run it read, which the warning about an old model needs.
     monkeypatch.setattr(fem_code.design_results, "members", lambda ctx: _results(ctx) and found)
     monkeypatch.setattr(table_results, "require_results", _results)
-    monkeypatch.setattr("saengine.fem.display.results_stale", lambda out, model: True)
+    monkeypatch.setattr("saengine.structural.results.results_stale", lambda out, model: True)
     monkeypatch.setattr(fem_common, "_judged", (None, False))
     for window in ("utilisationMap", "failedMembers", "governingCase", "checkDetails"):
         assert any("model changed" in p for p in _run(f"femCode.{window}")["problems"]), window

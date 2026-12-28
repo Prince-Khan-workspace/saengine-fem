@@ -6,8 +6,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from saengine.fem import loads as fl
-from saengine.fem.loads import (
+from saengine.structural import loads as fl
+from saengine.structural.loads import (
     WindDesignCases,
     WindLevel,
     leeward_coefficient,

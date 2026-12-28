@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from saengine.codes import context as code_context
+from saengine.codes.report_clauses import in_force
 from saengine.design import check as design_check
 from saengine.design import clauses
 from saengine.features import (
@@ -44,8 +45,8 @@ from saengine.features.fem_loads import (
     station_forces,
     unread_combinations,
 )
-from saengine.fem import combinations, result_tables
-from saengine.report.clauses import in_force
+from saengine.fem import result_tables
+from saengine.structural import combinations
 
 #: The columns of a member with its governing check.
 GOVERNING_COLUMNS = [

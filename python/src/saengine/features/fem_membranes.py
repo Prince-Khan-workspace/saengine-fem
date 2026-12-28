@@ -60,9 +60,9 @@ from saengine.features.fem_common import export_fem_file, load_objects
 )
 def cutting_patterns(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     from saengine.codes import context as code_context
+    from saengine.codes.report_clauses import in_force
     from saengine.design import membranes
     from saengine.fem import cutting_patterns as cp
-    from saengine.report.clauses import in_force
 
     _, types = load_objects(ctx)
     found = {k: o for k, o in types.items() if getattr(o, "kind", None) == "membrane"}

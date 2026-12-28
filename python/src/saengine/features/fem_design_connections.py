@@ -5,8 +5,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from saengine.design import steel_connections
-from saengine.drawings import detailing
+from saengine.codes.report_clauses import in_force
+from saengine.design import detailing, steel_connections
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -25,7 +25,6 @@ from saengine.features.fem_common import (
     load_objects,
     steel_defaults,
 )
-from saengine.report.clauses import in_force
 
 #: The joints an object type can have: its field, and what the design run calls the result
 #: (the connection's own type when None).

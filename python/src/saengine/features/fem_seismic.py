@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from saengine.codes.report_clauses import in_force
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -34,7 +35,7 @@ from saengine.features.fem_common import (
     require_results,
     seismic_site,
 )
-from saengine.fem import (
+from saengine.structural import (
     irregularity,
     loads,
     records,
@@ -44,7 +45,6 @@ from saengine.fem import (
     spectral_matching,
     torsional_effects,
 )
-from saengine.report.clauses import in_force
 
 
 @feature(
@@ -481,7 +481,7 @@ def seismic_coefficient(ctx: FeatureContext, values: dict[str, Any]) -> dict[str
                 rows,
             )
         ],
-        notes=["Computed via saengine.fem.loads.approximate_period and elf_coefficient."],
+        notes=["Computed via saengine.structural.loads.approximate_period and elf_coefficient."],
     )
 
 
@@ -769,7 +769,7 @@ def accelerogram(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
 )
 def spectrum_matching(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Compute response spectrum of seed accelerogram and compare to target site spectrum; with
-    a matching method, match it to the target (saengine.fem.spectral_matching.match)."""
+    a matching method, match it to the target (saengine.structural.spectral_matching.match)."""
     file = str(values.get("file") or "").strip()
     if file:
         path = Path(file) if Path(file).is_absolute() or ctx.root is None else ctx.root / file
@@ -803,7 +803,9 @@ def spectrum_matching(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
         )
     ]
     summary: dict[str, Any] = {"periods": len(periods), "meanSpectralRatio": mean_ratio}
-    notes = ["Computes 5%-damped elastic response spectrum via saengine.fem.spectral_matching."]
+    notes = [
+        "Computes 5%-damped elastic response spectrum via saengine.structural.spectral_matching."
+    ]
     method = str(values.get("method") or "none")
     if method != "none":
         matched, more = _matched(ctx, settings, dt, acc, method, values)

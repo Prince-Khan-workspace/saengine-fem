@@ -33,7 +33,8 @@ from saengine.features import (
     story_results,
     table_results,
 )
-from saengine.fem import display, member_detail, result_tables, seismic_design
+from saengine.fem import display, member_detail, result_tables
+from saengine.structural import seismic_design
 
 UNITS = {"P": "kN", "V2": "kN", "V3": "kN", "T": "kN·m", "M2": "kN·m", "M3": "kN·m"}
 STATIONS = [("B1", 0.0), ("B1", 3.0), ("B1", 6.0), ("C1", 0.0), ("C1", 3.0)]

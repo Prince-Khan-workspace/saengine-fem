@@ -1,5 +1,5 @@
 """T35: record search over a user's flatfile (saengine.fem.record_search) and time-domain
-wavelet matching (saengine.fem.spectral_matching). Offline: the flatfile is written here.
+wavelet matching (saengine.structural.spectral_matching). Offline: the flatfile is written here.
 
 Worked example of the log fit: target Sa 0.5, 0.4, 0.3 g and record Sa 0.3, 0.25, 0.2 g at
 three periods. ln(target / record) = 0.5108, 0.4700, 0.4055; mean 0.4621, f = e^0.4621 =
@@ -18,7 +18,7 @@ import pytest
 from saengine.codes import context as code_context
 from saengine.codes import registry
 from saengine.fem import record_search as rs
-from saengine.fem import records, spectral_matching
+from saengine.structural import records, spectral_matching
 
 PERIODS = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 3.0, 4.0]
 

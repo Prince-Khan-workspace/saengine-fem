@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from saengine.codes.report_clauses import in_force
 from saengine.design import (
     slender,
 )
@@ -21,7 +22,6 @@ from saengine.features.design_results import check_window, foundation_window, pr
 from saengine.features.fem_common import (
     concrete_rebar_defaults,
 )
-from saengine.report.clauses import in_force
 
 
 @feature(
@@ -132,7 +132,7 @@ def development_length(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
     """Compute tension, compression, and standard 90-degree hook development lengths."""
     fc, fy = concrete_rebar_defaults(ctx)
     db = values["barDiameterMm"]
-    from saengine.drawings import detailing
+    from saengine.design import detailing
 
     # The detailing engine's development lengths (the code pack's rules), with their clauses.
     with in_force(ctx.root):

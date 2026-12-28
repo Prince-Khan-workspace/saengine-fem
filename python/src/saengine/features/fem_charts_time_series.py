@@ -35,7 +35,7 @@ from saengine.features.fem_common import (
     require_results,
     results_dir,
 )
-from saengine.fem import spectral_matching
+from saengine.structural import spectral_matching
 
 G = 9.80665
 NO_HISTORY = (
@@ -84,7 +84,7 @@ def transient_entries(ctx: FeatureContext) -> list[dict[str, Any]]:
 
 
 def _loaded(ctx: FeatureContext, entry: dict[str, Any]) -> Any:
-    from saengine.fem.story_response import load_cached
+    from saengine.structural.results import load_cached
 
     out_dir, _ = require_results(ctx)
     manifest = json.loads((Path(out_dir) / "manifest.json").read_text(encoding="utf-8"))
@@ -115,8 +115,8 @@ def roof_node(ctx: FeatureContext, entry: dict[str, Any]) -> int:
 def ground_acceleration(ctx: FeatureContext, entry: dict[str, Any], times: np.ndarray) -> Any:
     """The ground acceleration of the case at ``times``, (steps, X Y Z) [m/s²]; None when the
     record cannot be read."""
-    from saengine.fem import records
-    from saengine.fem.linear_time_history import transient_cases
+    from saengine.structural import records
+    from saengine.structural.linear_time_history import transient_cases
 
     _, model_path = require_results(ctx)
     project = json.loads(Path(model_path).read_text(encoding="utf-8"))

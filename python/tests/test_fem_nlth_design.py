@@ -23,8 +23,8 @@ from opensees_studio.core.target_spectrum import TargetSpectrum
 
 from saengine.codes import context as code_context
 from saengine.codes import registry
-from saengine.fem import records as rec
-from saengine.fem import spectral_matching as sm
+from saengine.structural import records as rec
+from saengine.structural import spectral_matching as sm
 
 US, EU = "aci318-asce7-22", "eurocodes"
 
@@ -256,7 +256,7 @@ def test_frame_with_three_matched_records(frame, monkeypatch: pytest.MonkeyPatch
     # P3's hinges over the records (the US pack's ASCE 41 tables).
     from opensees_studio.services.result_store import load_manifest
 
-    from saengine.fem.story_response import load_cached
+    from saengine.structural.results import load_cached
 
     entry = next(e for e in load_manifest(out)["cases"] if e["result_type"] == "TransientResults")
     results = load_cached(entry, out)

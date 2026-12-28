@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 
+from saengine.codes.report_clauses import in_force
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -27,7 +28,6 @@ from saengine.features.fem_common import (
     seismic_site,
 )
 from saengine.fem import story_response
-from saengine.report.clauses import in_force
 
 _ASSUMED = "No building model is open: storeys of 3.2 m are assumed."
 _PATTERNS = {"M": "First mode", "E": "Static earthquake", "U": "Uniform"}

@@ -51,7 +51,7 @@ export const LOADS_DERIVATION_SOURCE = { part: 'loads', key: 'loads', label: loc
 export const MEMBER_LOADS_FILE = 'loads.json';
 /**
  * The architecture (`05 Floor Plan/architecture.json`, `saengine.library.architecture`): its walls
- * and rooms load the model (`saengine.fem.architecture_loads`); a source once it has a wall or a
+ * and rooms load the model (`saengine.structural.architecture_loads`); a source once it has a wall or a
  * room (key `architecture`). A file beside the floor plan, like the member loads.
  */
 export const ARCHITECTURE_DERIVATION_SOURCE = { part: 'architecture', key: 'architecture', label: localize('fem.source.architecture', "Architecture") } as const;
@@ -76,7 +76,7 @@ interface IFemDerivation {
 	readonly problems?: readonly string[];
 }
 
-/** A zone of the wind components-and-cladding pressures (`saengine.fem.loads.cladding_pressures`). */
+/** A zone of the wind components-and-cladding pressures (`saengine.structural.loads.cladding_pressures`). */
 export interface IFemCladdingZone {
 	readonly surface: 'wall' | 'roof';
 	readonly zone: string;
@@ -113,13 +113,13 @@ export interface IFemWindSummary {
 export const PUSHOVER_FILE = 'pushover.osmodel';
 /** B36: the nonlinear time history model, derived beside the analysis model when the settings ask for it. */
 export const HISTORY_FILE = 'nonlinear-history.osmodel';
-/** The temperature case's fixed-end forces, beside the model when the settings have the case T (`saengine.fem.thermal`). */
+/** The temperature case's fixed-end forces, beside the model when the settings have the case T (`saengine.structural.thermal`). */
 export const THERMAL_FILE = 'thermal.json';
 /** The column bases' soil springs, beside the model when the supports are soil springs (`saengine.fem.ssi`). */
 export const SSI_FILE = 'ssi.json';
-/** The members' support face offsets, beside the model when the settings model end offsets (`saengine.fem.end_zones`). */
+/** The members' support face offsets, beside the model when the settings model end offsets (`saengine.structural.end_zones`). */
 export const FACES_FILE = 'faces.json';
-/** The isolation design, beside the model when a column type has a seismic isolator (`saengine.fem.isolation`). */
+/** The isolation design, beside the model when a column type has a seismic isolator (`saengine.structural.isolation`). */
 export const ISOLATION_FILE = 'isolation.json';
 /** Alpha 9 P6: the damper design, beside the model when a brace type has a damper (`saengine.fem.dampers`). */
 export const DAMPERS_FILE = 'dampers.json';

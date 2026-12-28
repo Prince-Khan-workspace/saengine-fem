@@ -10,11 +10,11 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from saengine.bim.ifc import export_ifc
 from saengine.fem.derive import G, derive_fem
 from saengine.fem.display import result_view, tetrahedron_stress, von_mises
 from saengine.library import ObjectLibrary, default_material_library
 from saengine.library.bim import BlockElement, generate_from_structure, source_stamp
-from saengine.library.ifc import export_ifc
 from saengine.library.settings import default_project_settings
 from saengine.library.structure import StructuralModel, default_structural_model
 

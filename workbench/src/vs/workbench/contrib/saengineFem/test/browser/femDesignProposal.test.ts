@@ -14,7 +14,7 @@ const B1_CURRENT = { material: 'B500', cover: 40, longitudinal: [{ position: 'to
 const B1_PROPOSED = { material: 'B500', cover: 40, longitudinal: [{ position: 'top' as const, count: 4, dia: 20 }, { position: 'bottom' as const, count: 3, dia: 16 }], transverse: { type: 'stirrup' as const, dia: 10, spacing: 150, legs: 2 }, text: '4 Ø20 top, 3 Ø16 bottom, Ø10 @ 150' };
 
 /**
- * As `saengine.design.proposal` reports it: B1 needs heavier bars (B3 governs, B4 needs much
+ * As `saengine.fem.proposal` reports it: B1 needs heavier bars (B3 governs, B4 needs much
  * less), B2 keeps its bars, C1 is too small. Foundations are 9 Substructure's (none here).
  */
 const BY_TYPE: IFemDesignProposal = {

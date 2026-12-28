@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from saengine.codes.report_clauses import in_force
 from saengine.design import slab_service
 from saengine.features import (
     FeatureContext,
@@ -25,7 +26,6 @@ from saengine.features import (
     text,
 )
 from saengine.features.fem_common import require_results
-from saengine.report.clauses import in_force
 
 _PARTITIONS = [
     ("sensitive", "Likely to be damaged (masonry partitions)"),

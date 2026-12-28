@@ -6,6 +6,7 @@ import math
 from datetime import UTC
 from typing import Any
 
+from saengine.codes.report_clauses import in_force
 from saengine.design import crack_control, deflection
 from saengine.features import (
     FeatureContext,
@@ -29,14 +30,9 @@ from saengine.features.fem_common import (
 )
 from saengine.features.fem_loads import chosen_results, unread_combinations
 from saengine.fem import (
-    combinations,
-    concrete_time,
-    settlement,
-)
-from saengine.fem import (
     floor_vibration as fem_floor_vibration,
 )
-from saengine.report.clauses import in_force
+from saengine.structural import combinations, concrete_time, settlement
 
 #: A reaction this small [kN] is rounding, not uplift.
 UPLIFT_TOLERANCE_KN = 0.01
@@ -537,7 +533,7 @@ def creep_shrinkage(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
                 rows,
             )
         ],
-        notes=["Evaluated via saengine.fem.concrete_time under active code pack."],
+        notes=["Evaluated via saengine.structural.concrete_time under active code pack."],
     )
 
 
@@ -801,7 +797,7 @@ def support_settlement(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
                 rows,
             )
         ],
-        notes=["Evaluated via saengine.fem.settlement."],
+        notes=["Evaluated via saengine.structural.settlement."],
     )
 
 

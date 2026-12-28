@@ -9,8 +9,8 @@ from typing import Any
 
 import ezdxf
 
-from saengine.design import bars, punching, rc_detailing
-from saengine.drawings import bbs, detailing
+from saengine.codes.report_clauses import in_force
+from saengine.design import bars, bbs, detailing, punching, rc_detailing
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
@@ -26,7 +26,6 @@ from saengine.features.fem_common import (
     concrete_rebar_defaults,
     export_fem_file,
 )
-from saengine.report.clauses import in_force
 
 
 def _schedule(ctx: FeatureContext) -> tuple[dict[str, Any], bbs.BarSchedule]:
@@ -265,7 +264,7 @@ def splice_design(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
                 rows,
             )
         ],
-        notes=["Computed via saengine.drawings.detailing under active code pack."],
+        notes=["Computed via saengine.design.detailing under active code pack."],
     )
 
 
@@ -604,7 +603,7 @@ def rebar_anchorage(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
                 rows,
             )
         ],
-        notes=["Computed via saengine.drawings.detailing under active code pack."],
+        notes=["Computed via saengine.design.detailing under active code pack."],
     )
 
 

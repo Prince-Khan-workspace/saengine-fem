@@ -368,7 +368,7 @@ registerWorkbenchContribution2(FemModelEditorResolverContribution.ID, FemModelEd
 // Seismic > Ground Motion > Record Search; offline, no third-party records bundled) are built.
 
 // T36 / alpha 9 P6: seismic isolators (B37, an option of the column types) and supplemental
-// dampers (an option of the brace types) are built: saengine.fem.isolation, saengine.fem.dampers.
+// dampers (an option of the brace types) are built: saengine.structural.isolation, saengine.fem.dampers.
 
 // T14 / #302: cracked long-term FE deflection of slabs and crack widths are built:
 // saengine.design.slab_service (Design > Slab Checks, the results bar's slab contours).
