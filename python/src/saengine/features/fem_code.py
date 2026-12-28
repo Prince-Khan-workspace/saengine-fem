@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import re
 from datetime import UTC
 from typing import Any
 
@@ -10,10 +12,12 @@ import numpy as np
 
 from saengine.codes import context as code_context
 from saengine.design import check as design_check
+from saengine.design import clauses
 from saengine.features import (
     FeatureContext,
     FeatureInputError,
     checkbox,
+    design_results,
     feature,
     number,
     result,
@@ -21,63 +25,195 @@ from saengine.features import (
     table,
     text,
 )
+from saengine.features import table_results as tr
 from saengine.features.fem_common import (
+    combination_pairs,
     export_fem_file,
     format_json,
     load_bim,
-    load_materials,
     load_objects,
     load_settings,
     optional_osmodel,
     require_results,
 )
+from saengine.features.fem_loads import (
+    FORCES,
+    chosen_results,
+    force_extremes,
+    governing,
+    station_forces,
+    unread_combinations,
+)
 from saengine.fem import combinations, result_tables
 from saengine.report.clauses import in_force
 
+#: The columns of a member with its governing check.
+GOVERNING_COLUMNS = [
+    ("member", "Member"),
+    ("kind", "Kind"),
+    ("type", "Type"),
+    ("utilisation", "DCR"),
+    ("status", "Status"),
+    ("governing", "Governing check"),
+    ("combination", "Combination"),
+]
 
-def _design_run(ctx: FeatureContext) -> dict[str, Any]:
-    out_dir, _ = require_results(ctx)
-    _, model = optional_osmodel(ctx)
-    bim = load_bim(ctx)
-    obj_lib, _ = load_objects(ctx)
-    mat_lib, _ = load_materials(ctx)
-    settings = load_settings(ctx)
-    if not (model and bim and obj_lib and mat_lib):
-        raise FeatureInputError("Missing BIM, Objects, Materials, or OSModel for code checks.")
-    with in_force(ctx.root):
-        return design_check.design(model, out_dir, bim, obj_lib, mat_lib, settings)
+
+def _governing_rows(members: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One row per member with its governing check, the most utilised first. A member without
+    any capacity has an infinite ratio, shown empty with the status Fail."""
+    rows = []
+    for m in members:
+        check = m["governingCheck"]
+        failing = [c for c in m["checks"] if design_results.status(c) == "Fail"]
+        if not m["ok"] and failing:
+            # The reason a member fails is a check it fails, not the largest ratio of the rest.
+            check = max(failing, key=lambda c: c["utilisation"])
+        rows.append(
+            {
+                "member": m["member"],
+                "kind": m.get("kind"),
+                "type": m.get("type"),
+                "utilisation": m["utilisation"],
+                "ok": m["ok"],
+                "status": "OK" if m["ok"] else "Fail",
+                "governing": check.get("name"),
+                "combination": check.get("combination"),
+            }
+        )
+    return sorted(rows, key=lambda r: -r["utilisation"])
+
+
+def _dcr(value: float) -> str:
+    return f"{value:.3f}" if math.isfinite(value) else "no capacity"
+
+
+def _check_rows(member: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every check of one member, failures and the highest ratios first; what a check does not
+    state stays empty."""
+    rows = [
+        {
+            "check": c.get("name"),
+            "demand": c.get("demand"),
+            "capacity": c.get("capacity"),
+            "unit": c.get("unit"),
+            "dcr": c["utilisation"],
+            "status": design_results.status(c),
+            "combination": c.get("combination"),
+            "clause": c.get("clause"),
+            "note": c.get("note"),
+        }
+        for c in member["checks"]
+    ]
+    # The strength and service checks give the member its ratio; the rules on bars come after.
+    return sorted(
+        rows,
+        key=lambda r: (r["status"] != "Fail", str(r["check"]).startswith("Detailing"), -r["dcr"]),
+    )
+
+
+def _factors(factors: dict[str, float]) -> str:
+    return " + ".join(f"{v:g} {k}" for k, v in factors.items() if v).replace("+ -", "- ")
+
+
+def _leading(factors: dict[str, float]) -> str:
+    """The set a combination belongs to: earthquake, wind or gravity."""
+    used = [case for case, factor in factors.items() if factor]
+    if any(c.upper().startswith(("EX", "EY", "EZ")) for c in used):
+        return "Earthquake"
+    if any(c.upper().startswith("W") for c in used):
+        return "Wind"
+    return "Gravity"
+
+
+def _shown(value: Any) -> str:
+    return f"{value:g}" if isinstance(value, int | float) else "not stated"
+
+
+def _spaced(name: str) -> str:
+    """ "shearSeismic" -> "shear seismic"."""
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name).lower()
+
+
+#: What usually helps, by the name of the governing check (the first pattern that matches).
+_REMEDIES = (
+    (r"hoop|\btie|confine|stirrup", "Space the ties closer, or use a larger tie."),
+    (
+        r"shear|torsion",
+        "Space the stirrups closer or add legs; if the section limits it, make it larger.",
+    ),
+    (r"deflection", "Make the section deeper, or add tension bars."),
+    (r"crack", "Use smaller bars at a closer spacing."),
+    (r"slender", "Make the column wider in this direction, or brace it."),
+    (r"axial|biaxial", "Add longitudinal bars, make the column larger, or use stronger concrete."),
+    (r"hogging|top", "Add top bars, or make the section deeper."),
+    (r"sagging|bottom", "Add bottom bars, or make the section deeper."),
+    (r"flexure|moment|chord", "Add longitudinal bars, or make the section deeper."),
+    (r"width|dimension|depth", "Change the section's size: more bars do not help."),
+)
 
 
 @feature(
     "femCode.designEnvelopes",
     "Design Envelopes",
     part="fem",
-    fields=[],
+    fields=[text("memberId", "Member (blank = every member)", "")],
     requires_project=True,
 )
 def design_envelopes(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Build factored design force envelopes across all active combinations."""
-    out_dir, model_path = require_results(ctx)
-    idx = result_tables.table_index(out_dir, model_path)
-    env_entries = [
-        e for e in idx.get("results", []) if e.get("group") in ("combination", "envelope")
-    ]
-    if not env_entries:
-        raise FeatureInputError("No design combination envelopes found in 08 FEM/model.results.")
-    rows = [
-        {"key": str(e["key"]), "label": str(e["label"]), "group": str(e["group"])}
-        for e in env_entries
-    ]
+    """The least and greatest of all six forces of each member over the design combinations,
+    and the combinations that govern its moment, shear and axial force."""
+    found, names = force_extremes(ctx, "", values["memberId"])
+    rows = []
+    for r in found:
+        row = {"member": r["member"]}
+        for force in FORCES:
+            row[f"{force}min"], row[f"{force}max"] = r[f"{force}min"], r[f"{force}max"]
+        for force in ("P", "V2", "M3"):
+            row[f"{force}By"] = governing(r, force)["by"]
+        rows.append(row)
+    largest = {}
+    for force in ("P", "V2", "M3"):
+        top = max(found, key=lambda r: abs(governing(r, force)["value"]))
+        value = governing(top, force)
+        largest[force] = f"{value['value']:g} {FORCES[force]}, {top['member']} at {value['at']:g} m"
     return result(
-        summary={"envelopeSets": len(rows)},
+        summary={
+            "envelopeSets": len(names),
+            "members": len(rows),
+            "largestAxial": largest["P"],
+            "largestShear": largest["V2"],
+            "largestMoment": largest["M3"],
+        },
         tables=[
             table(
-                "Design combination envelopes",
-                [("key", "Key"), ("label", "Label"), ("group", "Group")],
+                "Design forces per member",
+                [
+                    ("member", "Member"),
+                    *(
+                        (f"{f}{s}", f"{f} {s}", u)
+                        for f, u in FORCES.items()
+                        for s in ("min", "max")
+                    ),
+                    ("PBy", "P from"),
+                    ("V2By", "V2 from"),
+                    ("M3By", "M3 from"),
+                ],
                 rows,
-            )
+            ),
+            table(
+                "Combinations read",
+                [("combination", "Combination")],
+                [{"combination": n} for n in names],
+            ),
         ],
-        notes=["Envelopes aggregate ULS and seismic combinations."],
+        notes=[
+            (
+                "Tension and sagging are positive. Both signs of the response spectrum combinations "
+                "are included. The least and greatest of different forces need not act together."
+            ),
+            *unread_combinations(ctx),
+        ],
     )
 
 
@@ -85,36 +221,52 @@ def design_envelopes(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
     "femCode.forceEnvelopes",
     "Force Envelopes",
     part="fem",
-    fields=[text("memberPrefix", "Member set prefix (blank = all)", "")],
+    fields=[
+        text("memberPrefix", "Member or start of its name (blank = all)", ""),
+        text("caseCode", "Case or combination (blank = all design combinations)", ""),
+    ],
     requires_project=True,
 )
 def force_envelopes(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Tabulate governing member force demands across a filtered member group."""
-    out_dir, model_path = require_results(ctx)
-    idx = result_tables.table_index(out_dir, model_path)
-    first = next(
-        (
-            e
-            for e in idx.get("results", [])
-            if any(t["id"] == "members" for t in e.get("tables", []))
-        ),
-        None,
-    )
-    if first is None:
-        raise FeatureInputError("No member force tables found in 08 FEM/model.results.")
-    tbl = result_tables.result_table(out_dir, model_path, first["key"], "members")
-    cols = [(c["key"], c["title"]) for c in tbl.get("columns", [])]
-    keys = [c[0] for c in cols]
-    pref = values["memberPrefix"].strip().lower()
-    rows = [
-        dict(zip(keys, r, strict=False))
-        for r in tbl.get("rows", [])
-        if not pref or pref in str(r[0]).lower()
-    ][:40]
+    """The least and greatest forces at each station along the members."""
+    entries = chosen_results(ctx, "members", values["caseCode"])
+    prefix = values["memberPrefix"].strip().lower()
+    rows = station_forces(ctx, entries, lambda name: name.lower().startswith(prefix))
+    # The name of a member is that member: "C-A1-L1" does not ask for "C-A1-L10".
+    rows = [r for r in rows if r["member"].lower() == prefix] or rows
+    if not rows:
+        raise FeatureInputError(f"No member's name starts with '{values['memberPrefix'].strip()}'.")
+    label = tr.code(entries[0]) if len(entries) == 1 else f"{len(entries)} design combinations"
+    notes = ["Tension and sagging are positive.", *unread_combinations(ctx, values["caseCode"])]
+    if len(rows) > design_results.MAX_ROWS:
+        notes.append(
+            f"The first {design_results.MAX_ROWS} of {len(rows)} stations are listed: name a "
+            "member to see the others."
+        )
     return result(
-        summary={"case": str(first["label"]), "rows": len(rows)},
-        tables=[table(f"Member force envelopes ({first['label']})", cols[:7], rows)],
-        notes=["Filtered member force envelope table."],
+        summary={
+            "result": label,
+            "members": len({r["member"] for r in rows}),
+            "stations": len(rows),
+            "leastMoment": min(r["M3min"] for r in rows),
+            "greatestMoment": max(r["M3max"] for r in rows),
+        },
+        tables=[
+            table(
+                f"Member forces: {label}",
+                [
+                    ("member", "Member"),
+                    ("station", "Station", "m"),
+                    *(
+                        (f"{f}{s}", f"{f} {s}", u)
+                        for f, u in FORCES.items()
+                        for s in ("min", "max")
+                    ),
+                ],
+                rows[: design_results.MAX_ROWS],
+            )
+        ],
+        notes=notes,
     )
 
 
@@ -126,23 +278,45 @@ def force_envelopes(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     requires_project=True,
 )
 def combination_sets(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Group active strength, serviceability, and seismic design combinations."""
+    """The combinations of the project's design, grouped by the loads that lead them, and the
+    service combinations of the code pack."""
     require_results(ctx)
     settings = load_settings(ctx)
     _, model = optional_osmodel(ctx)
-    present = combinations.model_cases(model) if model else {"D", "L", "EX", "EY"}
+    if model is None:
+        raise FeatureInputError("Derive the analysis model first: it has the load cases.")
+    present = combinations.model_cases(model)
     with in_force(ctx.root):
-        des = combinations.design_combinations(settings, present)
+        design = combinations.design_combinations(settings, present)
+        service = combinations.service_combinations(present)
     rows = [
-        {"name": str(getattr(c, "name", "")), "factors": str(getattr(c, "factors", ""))}
-        for c in des
+        {"set": _leading(dict(c.factors)), "name": c.name, "factors": _factors(dict(c.factors))}
+        for c in design
+    ] + [
+        {"set": "Service", "name": name, "factors": _factors(factors)}
+        for name, factors in combination_pairs(service)
     ]
+    spectrum = [
+        {
+            "set": "Response spectrum",
+            "name": str(e["label"]),
+            "factors": "both signs of the earthquake part",
+        }
+        for e in tr.entries(ctx, "members")
+        if e["group"] == "spectrum"
+    ]
+    rows += spectrum
+    counts = {s: sum(r["set"] == s for r in rows) for s in dict.fromkeys(r["set"] for r in rows)}
     return result(
-        summary={"designCombinations": len(rows)},
+        summary={"designCombinations": len(design) + len(spectrum), "service": len(service)},
         tables=[
-            table("Active design combination set", [("name", "Name"), ("factors", "Factors")], rows)
+            table(
+                "Combinations",
+                [("set", "Set"), ("name", "Name"), ("factors", "Factors")],
+                rows,
+            )
         ],
-        notes=["Grouped for strength and stability code verification."],
+        notes=[", ".join(f"{s}: {n}" for s, n in counts.items()) + "."],
     )
 
 
@@ -154,31 +328,18 @@ def combination_sets(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
     requires_project=True,
 )
 def utilisation_map(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Map governing demand-to-capacity ratios across all designed members."""
-    res = _design_run(ctx)
-    rows = [
-        {
-            "member": str(m.get("member", "")),
-            "kind": str(m.get("kind", "")),
-            "utilisation": float(m.get("utilisation", 0.0)),
-            "ok": bool(m.get("ok", True)),
-        }
-        for m in res.get("members", [])
-    ]
-    rows.sort(key=lambda r: -r["utilisation"])
+    """The utilisation of every checked member with the check and combination that govern it."""
+    rows = _governing_rows(design_results.members(ctx))
+    notes = ["DCR: demand over capacity. An empty one means the member has no capacity at all."]
     return result(
         summary={
             "membersChecked": len(rows),
-            "maxUtilisation": rows[0]["utilisation"] if rows else 0.0,
+            "failing": sum(not r["ok"] for r in rows),
+            "maxUtilisation": rows[0]["utilisation"],
+            "governingMember": rows[0]["member"],
         },
-        tables=[
-            table(
-                "Member utilisation map",
-                [("member", "Member"), ("kind", "Kind"), ("utilisation", "DCR"), ("ok", "OK")],
-                rows[:50],
-            )
-        ],
-        notes=["Colour-mapped by demand/capacity ratio from saengine.design.check."],
+        tables=[table("Member utilisation", GOVERNING_COLUMNS, design_results.capped(rows, notes))],
+        notes=notes,
     )
 
 
@@ -190,35 +351,18 @@ def utilisation_map(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     requires_project=True,
 )
 def critical_members(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Rank the highest-utilisation governing members across the structural model."""
-    res = _design_run(ctx)
-    rows = sorted(
-        [
-            {
-                "member": str(m.get("member", "")),
-                "kind": str(m.get("kind", "")),
-                "utilisation": float(m.get("utilisation", 0.0)),
-                "governing": str((m.get("governingCheck") or {}).get("name", "-")),
-            }
-            for m in res.get("members", [])
-        ],
-        key=lambda r: -r["utilisation"],
-    )[: int(values["topN"])]
+    """The members with the highest utilisation, the worst first."""
+    found = _governing_rows(design_results.members(ctx))
+    rows = found[: int(values["topN"])]
     return result(
-        summary={"criticalShown": len(rows), "peakDcr": rows[0]["utilisation"] if rows else 0.0},
-        tables=[
-            table(
-                "Top critical members by utilisation",
-                [
-                    ("member", "Member"),
-                    ("kind", "Kind"),
-                    ("utilisation", "DCR"),
-                    ("governing", "Governing Check"),
-                ],
-                rows,
-            )
-        ],
-        notes=["Sorted descending by governing strength/detailing utilisation."],
+        summary={
+            "criticalShown": len(rows),
+            "membersChecked": len(found),
+            "peakDcr": rows[0]["utilisation"],
+            "peakMember": rows[0]["member"],
+        },
+        tables=[table("Most utilised members", GOVERNING_COLUMNS, rows)],
+        notes=[f"The {len(rows)} most utilised of {len(found)} checked members."],
     )
 
 
@@ -230,35 +374,25 @@ def critical_members(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
     requires_project=True,
 )
 def overstress_list(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """List structural members whose utilisation ratio exceeds the threshold."""
-    res = _design_run(ctx)
-    thr = values["thresholdDcr"]
-    over = [
-        {
-            "member": str(m.get("member", "")),
-            "kind": str(m.get("kind", "")),
-            "utilisation": float(m.get("utilisation", 0.0)),
-            "governing": str((m.get("governingCheck") or {}).get("name", "-")),
-        }
-        for m in res.get("members", [])
-        if float(m.get("utilisation", 0.0)) > thr
-    ]
+    """The members whose utilisation is above the threshold, the worst first."""
+    limit = values["thresholdDcr"]
+    found = _governing_rows(design_results.members(ctx))
+    over = [r for r in found if r["utilisation"] > limit]
+    notes = [] if over else [f"None of the {len(found)} checked members is above {limit:g}."]
+    others = sum(not r["ok"] and r["utilisation"] <= limit for r in found)
+    if others:
+        notes.append(
+            f"{others} other member{'s fail' if others > 1 else ' fails'} a check below this "
+            "ratio: see Failed Members."
+        )
     return result(
-        summary={"thresholdDcr": thr, "overstressedCount": len(over)},
-        tables=[
-            table(
-                f"Members exceeding DCR = {thr:g}",
-                [
-                    ("member", "Member"),
-                    ("kind", "Kind"),
-                    ("utilisation", "DCR"),
-                    ("governing", "Check"),
-                ],
-                over
-                or [{"member": "None", "kind": "-", "utilisation": 0.0, "governing": "All pass"}],
-            )
-        ],
-        notes=["Highlights members requiring larger section or increased reinforcement."],
+        summary={
+            "thresholdDcr": limit,
+            "overstressedCount": len(over),
+            "membersChecked": len(found),
+        },
+        tables=[table(f"Members above DCR {limit:g}", GOVERNING_COLUMNS, over)],
+        notes=notes,
     )
 
 
@@ -270,40 +404,41 @@ def overstress_list(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     requires_project=True,
 )
 def design_report(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compile complete structural member design summary report to Markdown."""
-    res = _design_run(ctx)
-    members = res.get("members", [])
+    """Export the utilisation of every checked member, with its governing check and
+    combination, as a Markdown report."""
+    rows = _governing_rows(design_results.members(ctx))
+    with in_force(ctx.root):
+        pack = str(code_context.code_name())
+    failing = sum(not r["ok"] for r in rows)
     lines = [
         "# Structural Design Summary Report",
         "",
-        f"- Members checked: {len(members)}",
-        f"- Passing: {sum(1 for m in members if m.get('ok'))}",
-        f"- Failing: {sum(1 for m in members if not m.get('ok'))}",
+        f"- Design code: {pack}",
+        f"- Members checked: {len(rows)}",
+        f"- Passing: {len(rows) - failing}",
+        f"- Failing: {failing}",
         "",
+        "| Member | Kind | Type | DCR | Status | Governing check | Combination |",
+        "|---|---|---|---|---|---|---|",
+        *(
+            f"| {r['member']} | {r['kind']} | {r['type']} | {_dcr(r['utilisation'])} "
+            f"| {r['status']} | {r['governing'] or '-'} | {r['combination'] or '-'} |"
+            for r in rows
+        ),
     ]
-    rows = []
-    for m in members[:50]:
-        r = {
-            "member": str(m.get("member", "")),
-            "kind": str(m.get("kind", "")),
-            "utilisation": float(m.get("utilisation", 0.0)),
-            "ok": bool(m.get("ok", True)),
-        }
-        rows.append(r)
-        lines.append(
-            f"- {r['member']} ({r['kind']}): DCR = {r['utilisation']:.3f} ({'OK' if r['ok'] else 'FAIL'})"
-        )
     path = export_fem_file(ctx, "design-summary-report.md", "\n".join(lines) + "\n")
+    notes = [f"Report exported to {path}"]
     return result(
-        summary={"membersChecked": len(members), "reportPath": str(path)},
+        summary={
+            "membersChecked": len(rows),
+            "failing": failing,
+            "maxUtilisation": rows[0]["utilisation"],
+            "reportPath": str(path),
+        },
         tables=[
-            table(
-                "Design summary report",
-                [("member", "Member"), ("kind", "Kind"), ("utilisation", "DCR"), ("ok", "OK")],
-                rows,
-            )
+            table("Design summary report", GOVERNING_COLUMNS, design_results.capped(rows, notes))
         ],
-        notes=[f"Report exported to {path}"],
+        notes=notes,
     )
 
 
@@ -311,52 +446,56 @@ def design_report(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     "femCode.calculationSheet",
     "Calculation Sheet",
     part="fem",
-    fields=[text("memberId", "Member ID (blank = first)", "")],
+    fields=[text("memberId", "Member (blank = most utilised)", "")],
     requires_project=True,
 )
 def calculation_sheet(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Generate detailed member-by-member calculation sheet to Markdown."""
-    res = _design_run(ctx)
-    members = res.get("members", [])
-    mid = values["memberId"].strip()
-    target = next(
-        (m for m in members if str(m.get("member", "")) == mid), members[0] if members else None
-    )
-    if target is None:
-        raise FeatureInputError("No designed members found.")
-    checks = target.get("checks", [])
-    lines = [f"# Calculation Sheet — {target.get('member')}", ""]
-    rows = []
-    for c in checks:
-        row = {
-            "check": str(c.get("name", "")),
-            "demand": float(c.get("demand", 0.0) or 0.0),
-            "capacity": float(c.get("capacity", 0.0) or 0.0),
-            "unit": str(c.get("unit", "")),
-            "dcr": float(c.get("utilisation", 0.0) or 0.0),
-            "ok": bool(c.get("ok", True)),
-        }
-        rows.append(row)
-        lines.append(
-            f"- {row['check']}: {row['demand']:.2f} / {row['capacity']:.2f} {row['unit']} (DCR {row['dcr']:.3f})"
-        )
-    path = export_fem_file(ctx, f"calc-sheet-{target.get('member')}.md", "\n".join(lines) + "\n")
+    """Export every check of one member, with demand, capacity, combination and basis, as a
+    Markdown calculation sheet."""
+    target = design_results.one_member(ctx, values["memberId"])
+    rows = _check_rows(target)
+    lines = [
+        f"# Calculation Sheet: {target['member']}",
+        "",
+        f"- Kind: {target.get('kind')}, type: {target.get('type')}",
+        f"- Utilisation: {_dcr(target['utilisation'])} ({'OK' if target['ok'] else 'Fail'})",
+        "",
+    ]
+    for r in rows:
+        lines += [
+            f"## {r['check']}: {r['status']}",
+            "",
+            f"- Demand {_shown(r['demand'])} against capacity {_shown(r['capacity'])} "
+            f"{r['unit'] or ''}".rstrip(),
+            f"- DCR: {_dcr(r['dcr'])}",
+            *([f"- Combination: {r['combination']}"] if r["combination"] else []),
+            *([f"- Clause: {r['clause']}"] if r["clause"] else []),
+            *([f"- Basis: {r['note']}"] if r["note"] else []),
+            "",
+        ]
+    name = re.sub(r"[^\w.+-]", "_", target["member"])
+    path = export_fem_file(ctx, f"calc-sheet-{name}.md", "\n".join(lines))
     return result(
         summary={
-            "member": str(target.get("member", "")),
+            "member": target["member"],
+            "type": target.get("type"),
             "checks": len(rows),
+            "failing": sum(r["status"] == "Fail" for r in rows),
+            "utilisation": target["utilisation"],
             "sheetPath": str(path),
         },
         tables=[
             table(
-                f"Calculation sheet: {target.get('member')}",
+                f"Calculation sheet: {target['member']}",
                 [
                     ("check", "Check"),
                     ("demand", "Demand"),
                     ("capacity", "Capacity"),
                     ("unit", "Unit"),
                     ("dcr", "DCR"),
-                    ("ok", "OK"),
+                    ("status", "Status"),
+                    ("combination", "Combination"),
+                    ("note", "Basis"),
                 ],
                 rows,
             )
@@ -376,8 +515,12 @@ def code_references(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     """List design clause references from the active code pack."""
     with in_force(ctx.root):
         pack_name = code_context.code_name()
-        refs = design_check.method_refs()
-    rows = [{"topic": str(k), "reference": str(v)} for k, v in refs.items()]
+        rows = [
+            {"topic": f"{group}: {key}", "reference": clauses.clause(group, key)}
+            for group, key in clauses.clause_keys()
+        ]
+    if not rows:
+        raise FeatureInputError(f"{pack_name} has no clause table.")
     return result(
         summary={"activePack": str(pack_name), "references": len(rows)},
         tables=[
@@ -396,39 +539,82 @@ def code_references(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     "Check Scope",
     part="fem",
     fields=[
-        checkbox("includeBeams", "Include beams", True),
-        checkbox("includeColumns", "Include columns", True),
-        checkbox("includeSlabs", "Include slabs", True),
+        checkbox("includeBeams", "Show beams", True),
+        checkbox("includeColumns", "Show columns", True),
+        checkbox("includeSlabs", "Show slabs", True),
+        checkbox("includeWalls", "Show walls", True),
     ],
     requires_project=False,
 )
 def check_scope(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Configure member categories included in the automated code-check run."""
+    """What the design run checked: the members of the building model of each kind against those
+    with checks, and the ones left out."""
     bim = load_bim(ctx)
-    counts = {"beam": 0, "column": 0, "slab": 0, "wall": 0}
-    if bim:
-        for el in bim.elements:
-            k = str(getattr(el, "kind", ""))
-            if k in counts:
-                counts[k] += 1
-    rows = [
-        {"kind": "Beams", "included": values["includeBeams"], "count": counts["beam"]},
-        {"kind": "Columns", "included": values["includeColumns"], "count": counts["column"]},
-        {"kind": "Slabs", "included": values["includeSlabs"], "count": counts["slab"]},
-    ]
+    if bim is None:
+        raise FeatureInputError("Generate the building model (06 BIM) first.")
+    shown = {
+        "beam": values["includeBeams"],
+        "column": values["includeColumns"],
+        "slab": values["includeSlabs"],
+        "wall": values["includeWalls"],
+    }
+    notes = []
+    try:
+        checked = {m["member"]: m for m in design_results.members(ctx)}
+    except FeatureInputError as error:
+        checked = {}
+        notes.append(f"Nothing is checked yet. {error}")
+    rows, missing = [], []
+    for kind in (k for k, wanted in shown.items() if wanted):
+        ids = [el.id for el in bim.elements if el.kind == kind]
+        done = [i for i in ids if i in checked]
+        rows.append(
+            {
+                "kind": f"{kind.capitalize()}s",
+                "count": len(ids),
+                "checked": len(done),
+                "failing": sum(not checked[i]["ok"] for i in done),
+                "notChecked": len(ids) - len(done),
+            }
+        )
+        missing += [{"member": i, "kind": kind} for i in ids if i not in checked]
+    modelled = {el.id for el in bim.elements}
+    others = sorted(i for i in checked if i not in modelled)
+    if others:
+        notes.append(
+            f"The design run also checked {len(others)} parts that are not single members: "
+            f"{', '.join(others[:8])}{', ...' if len(others) > 8 else ''}."
+        )
+    if missing and checked:
+        notes.append(
+            "A member has no checks when the design run does not cover its kind, or when its type "
+            "has no reinforcement or section."
+        )
     return result(
         summary={
-            "includedCategories": sum(1 for r in rows if r["included"]),
-            "totalElements": sum(r["count"] for r in rows if r["included"]),
+            "totalElements": sum(r["count"] for r in rows),
+            "checked": sum(r["checked"] for r in rows),
+            "notChecked": len(missing),
         },
         tables=[
             table(
-                "Code check scope",
-                [("kind", "Category"), ("included", "Included"), ("count", "Model Count")],
+                "Members in the model and members checked",
+                [
+                    ("kind", "Category"),
+                    ("count", "In the model"),
+                    ("checked", "Checked"),
+                    ("failing", "Failing"),
+                    ("notChecked", "Not checked"),
+                ],
                 rows,
-            )
+            ),
+            *(
+                [table("Not checked", [("member", "Member"), ("kind", "Kind")], missing)]
+                if missing and checked
+                else []
+            ),
         ],
-        notes=["Limits check execution to selected structural member families."],
+        notes=notes,
     )
 
 
@@ -440,28 +626,54 @@ def check_scope(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=False,
 )
 def member_groups(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Group structural members by 04 Objects type for batch design checking."""
+    """The members of the building model by their object type, which share section and bars, with
+    the highest utilisation of each group once the design has run."""
     bim = load_bim(ctx)
+    if bim is None:
+        raise FeatureInputError("Generate the building model (06 BIM) first.")
     _, objs = load_objects(ctx)
-    counts: dict[str, int] = {}
-    if bim:
-        for el in bim.elements:
-            t = str(getattr(el, "type", "Unknown"))
-            counts[t] = counts.get(t, 0) + 1
-    rows = [
-        {"type": t, "kind": str(getattr(objs.get(t), "kind", "-")), "members": cnt}
-        for t, cnt in sorted(counts.items())
-    ]
+    groups: dict[tuple[str, str], list[str]] = {}
+    for el in bim.elements:
+        groups.setdefault((str(el.type), str(el.kind)), []).append(el.id)
+    notes = []
+    try:
+        checked = {m["member"]: m for m in design_results.members(ctx)}
+    except FeatureInputError as error:
+        checked = {}
+        notes.append(f"No utilisations yet. {error}")
+    rows = []
+    for (type_id, kind), ids in sorted(groups.items()):
+        done = [checked[i] for i in ids if i in checked]
+        worst = max(done, key=lambda m: m["utilisation"], default=None)
+        rows.append(
+            {
+                "type": type_id,
+                "name": getattr(objs.get(type_id), "name", None),
+                "kind": kind,
+                "members": len(ids),
+                "checked": len(done),
+                "utilisation": worst and worst["utilisation"],
+                "worst": worst and worst["member"],
+            }
+        )
     return result(
-        summary={"groups": len(rows), "totalMembers": sum(counts.values())},
+        summary={"groups": len(rows), "totalMembers": len(bim.elements)},
         tables=[
             table(
-                "Object-type design groups",
-                [("type", "Object Type"), ("kind", "Kind"), ("members", "Members")],
-                rows or [{"type": "None", "kind": "-", "members": 0}],
+                "Design groups by object type",
+                [
+                    ("type", "Object Type"),
+                    ("name", "Name"),
+                    ("kind", "Kind"),
+                    ("members", "Members"),
+                    ("checked", "Checked"),
+                    ("utilisation", "Highest DCR"),
+                    ("worst", "Governing member"),
+                ],
+                rows,
             )
         ],
-        notes=["Members sharing an object type share cross-section and reinforcement definitions."],
+        notes=[*notes, "The members of a type share its section and bars: the worst one governs."],
     )
 
 
@@ -502,9 +714,9 @@ def load_case_sets(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
             "situation",
             "Design situation",
             [
-                ("persistent", "Persistent & Transient (ULS)"),
-                ("seismic", "Seismic Design Situation"),
-                ("accidental", "Accidental / Fire"),
+                ("persistent", "Persistent and transient"),
+                ("seismic", "Seismic"),
+                ("accidental", "Accidental or fire"),
             ],
             "persistent",
         )
@@ -512,28 +724,40 @@ def load_case_sets(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     requires_project=False,
 )
 def design_situations(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Inspect active load factor combinations for persistent, seismic, and accidental situations."""
-    present = {"D", "L", "WX", "WY", "EX", "EY"}
+    """The strength combinations of the code pack that belong to a design situation: those with
+    the earthquake are seismic, those the pack names accidental are accidental, the rest are
+    persistent."""
+    _, model = optional_osmodel(ctx)
+    present = (
+        combinations.model_cases(model) if model else {"D", "SD", "L", "Lr", "WX", "WY", "EX", "EY"}
+    )
+    wanted = values["situation"]
     with in_force(ctx.root):
-        combos = combinations.strength_combinations(present)
-    rows = [
-        {
-            "situation": values["situation"],
-            "combination": n,
-            "factors": ", ".join(f"{v:g}{k}" for k, v in f.items()),
-        }
-        for n, f in combos[:15]
-    ]
+        found = combination_pairs(combinations.strength_combinations(present))
+        pack = str(code_context.code_name())
+    rows = []
+    used = list(dict.fromkeys(case for _, factors in found for case in factors))
+    for name, factors in found:
+        if re.search(r"accident|fire", name, re.IGNORECASE):
+            situation = "accidental"
+        else:
+            situation = "seismic" if _leading(factors) == "Earthquake" else "persistent"
+        if situation == wanted:
+            rows.append(
+                {"loads": _leading(factors), "combination": name, "factors": _factors(factors)}
+            )
+    if not rows:
+        raise FeatureInputError(f"{pack} lists no {wanted} strength combinations for these loads.")
     return result(
-        summary={"situation": values["situation"], "combinations": len(rows)},
+        summary={"situation": wanted, "combinations": len(rows), "ofStrengthSet": len(found)},
         tables=[
             table(
-                "Design situation combinations",
-                [("situation", "Situation"), ("combination", "Name"), ("factors", "Factors")],
+                f"Combinations of the {wanted} situation",
+                [("loads", "Led by"), ("combination", "Name"), ("factors", "Factors")],
                 rows,
             )
         ],
-        notes=["Maps design situations to active code pack combination sets."],
+        notes=[f"From {pack}, for the load cases {', '.join(used)}."],
     )
 
 
@@ -545,24 +769,36 @@ def design_situations(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
     requires_project=False,
 )
 def partial_factors(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Read strength reduction factors φ / material partial factors γM from active code pack."""
+    """The resistance factors φ, and the partial factors on the materials where the code designs
+    with them, from the active code pack."""
+    from saengine.design import design_strength
+
+    def listed(source: Any, prefix: str) -> list[dict[str, Any]]:
+        data = source.model_dump() if hasattr(source, "model_dump") else dict(source or {})
+        return [
+            {"factor": f"{prefix}{_spaced(k)}", "value": float(v)}
+            for k, v in data.items()
+            if isinstance(v, int | float) and not isinstance(v, bool)
+        ]
+
     with in_force(ctx.root):
-        pack = code_context.current()
+        pack = str(code_context.current().name)
         factors = code_context.pack_table("factors")
-    phi_dict = getattr(factors, "phi", {}) if factors else {}
-    if not isinstance(phi_dict, dict):
-        phi_dict = phi_dict.model_dump() if hasattr(phi_dict, "model_dump") else {}
-    rows = [{"factor": str(k), "value": str(v)} for k, v in phi_dict.items()]
+        rows = listed(getattr(factors, "phi", None), "φ ")
+        rules = design_strength.rules()
+        rows += [r for r in listed(rules, "") if r["factor"].startswith("gamma")]
+    if not rows:
+        raise FeatureInputError(f"{pack} has no table of resistance factors.")
     return result(
-        summary={"pack": str(pack.name), "factorsCount": len(rows)},
+        summary={"pack": pack, "factorsCount": len(rows)},
         tables=[
             table(
-                "Active code pack resistance factors",
+                "Resistance factors of the code pack",
                 [("factor", "Factor"), ("value", "Value")],
-                rows or [{"factor": "phi", "value": "Pack default"}],
+                rows,
             )
         ],
-        notes=["Values read directly from active code pack factors table."],
+        notes=["Read from the active code pack; the design uses the same values."],
     )
 
 
@@ -574,36 +810,13 @@ def partial_factors(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     requires_project=True,
 )
 def failed_members(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """List all members failing one or more code checks with governing DCR and reason."""
-    res = _design_run(ctx)
-    failed = [
-        {
-            "member": str(m.get("member", "")),
-            "kind": str(m.get("kind", "")),
-            "utilisation": float(m.get("utilisation", 0.0)),
-            "check": str((m.get("governingCheck") or {}).get("name", "-")),
-        }
-        for m in res.get("members", [])
-        if not m.get("ok", True)
-    ]
+    """The members that fail a check, with the worst check each one fails."""
+    rows = _governing_rows(design_results.members(ctx))
+    failed = [r for r in rows if not r["ok"]]
     return result(
-        summary={"failedMembers": len(failed), "totalChecked": len(res.get("members", []))},
-        tables=[
-            table(
-                "Failing structural members",
-                [
-                    ("member", "Member"),
-                    ("kind", "Kind"),
-                    ("utilisation", "DCR"),
-                    ("check", "Governing Failure"),
-                ],
-                failed
-                or [
-                    {"member": "None", "kind": "-", "utilisation": 0.0, "check": "All members pass"}
-                ],
-            )
-        ],
-        notes=["Includes strength and non-passing seismic/detailing checks."],
+        summary={"failedMembers": len(failed), "totalChecked": len(rows)},
+        tables=[table("Failing members", GOVERNING_COLUMNS, failed)],
+        notes=[] if failed else [f"All {len(rows)} checked members pass."],
     )
 
 
@@ -615,32 +828,42 @@ def failed_members(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     requires_project=True,
 )
 def ratio_histogram(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Bin member utilisation ratios into a frequency histogram."""
-    res = _design_run(ctx)
-    vals = np.array([float(m.get("utilisation", 0.0)) for m in res.get("members", [])], dtype=float)
-    if not vals.size:
-        raise FeatureInputError("No member utilisations computed.")
-    counts, edges = np.histogram(
-        vals, bins=int(values["bins"]), range=(0.0, max(1.2, float(vals.max())))
-    )
-    rows = [
-        {"binRange": f"{edges[i]:.2f} – {edges[i + 1]:.2f}", "count": int(counts[i])}
-        for i in range(len(counts))
-    ]
+    """How many members fall in each band of utilisation."""
+    every = np.array([m["utilisation"] for m in design_results.members(ctx)], dtype=float)
+    vals = every[np.isfinite(every)]
+    without = int(every.size - vals.size)
+    rows = []
+    if vals.size:
+        counts, edges = np.histogram(
+            vals, bins=int(values["bins"]), range=(0.0, max(1.2, float(vals.max())))
+        )
+        rows = [
+            {
+                "binRange": f"{edges[i]:.2f} – {edges[i + 1]:.2f}",
+                "count": int(counts[i]),
+                "share": 100.0 * counts[i] / every.size,
+            }
+            for i in range(len(counts))
+        ]
+    if without:
+        rows.append(
+            {"binRange": "No capacity", "count": without, "share": 100.0 * without / every.size}
+        )
     return result(
         summary={
-            "members": int(vals.size),
-            "meanDcr": float(vals.mean()),
-            "maxDcr": float(vals.max()),
+            "members": int(every.size),
+            "meanDcr": float(vals.mean()) if vals.size else None,
+            "maxDcr": float(vals.max()) if vals.size else None,
+            "aboveOne": int((every > 1.0).sum()),
         },
         tables=[
             table(
                 "Utilisation ratio distribution",
-                [("binRange", "DCR Range"), ("count", "Members")],
+                [("binRange", "DCR Range"), ("count", "Members"), ("share", "Share", "%")],
                 rows,
             )
         ],
-        notes=["Shows efficiency distribution across designed members."],
+        notes=[f"{without} members have no capacity: they are not in the mean."] if without else [],
     )
 
 
@@ -652,32 +875,53 @@ def ratio_histogram(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     requires_project=True,
 )
 def governing_case(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Identify the governing load combination and check name for every designed member."""
-    res = _design_run(ctx)
-    rows = [
-        {
-            "member": str(m.get("member", "")),
-            "check": str((m.get("governingCheck") or {}).get("name", "-")),
-            "combination": str((m.get("governingCheck") or {}).get("combination", "-")),
-            "utilisation": float(m.get("utilisation", 0.0)),
-        }
-        for m in res.get("members", [])[:50]
-    ]
+    """The combination and the check that govern each member, and how many members each
+    combination governs."""
+    rows = _governing_rows(design_results.members(ctx))
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        groups.setdefault(
+            r["combination"] or "No combination (a rule on sizes or bars)", []
+        ).append(r)
+    counts = sorted(
+        (
+            {
+                "combination": name,
+                "members": len(found),
+                "maxUtilisation": max(r["utilisation"] for r in found),
+                "worstMember": found[0]["member"],
+            }
+            for name, found in groups.items()
+        ),
+        key=lambda r: -r["members"],
+    )
+    formed = [c for c in counts if not c["combination"].startswith("No combination")]
+    notes: list[str] = []
     return result(
-        summary={"members": len(rows)},
+        summary={
+            "members": len(rows),
+            "combinations": len(formed),
+            "governsMost": formed[0]["combination"] if formed else None,
+            "governedByRule": len(rows) - sum(c["members"] for c in formed),
+        },
         tables=[
             table(
-                "Governing check & combination per member",
+                "Members governed by each combination",
                 [
-                    ("member", "Member"),
-                    ("check", "Check"),
                     ("combination", "Combination"),
-                    ("utilisation", "DCR"),
+                    ("members", "Members"),
+                    ("maxUtilisation", "Highest DCR"),
+                    ("worstMember", "Member"),
                 ],
-                rows,
-            )
+                counts,
+            ),
+            table(
+                "Governing check and combination per member",
+                GOVERNING_COLUMNS,
+                design_results.capped(rows, notes),
+            ),
         ],
-        notes=["Maps each member to its controlling load combination."],
+        notes=notes,
     )
 
 
@@ -685,45 +929,41 @@ def governing_case(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     "femCode.checkDetails",
     "Check Details",
     part="fem",
-    fields=[text("memberId", "Member ID (blank = first)", "")],
+    fields=[text("memberId", "Member (blank = most utilised)", "")],
     requires_project=True,
 )
 def check_details(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Open detailed check equations, demands, and capacities for a chosen member."""
-    res = _design_run(ctx)
-    members = res.get("members", [])
-    mid = values["memberId"].strip()
-    m = next(
-        (x for x in members if str(x.get("member", "")) == mid), members[0] if members else None
-    )
-    if m is None:
-        raise FeatureInputError("No member check details available.")
-    rows = [
-        {
-            "check": str(c.get("name", "")),
-            "demand": float(c.get("demand", 0.0) or 0.0),
-            "capacity": float(c.get("capacity", 0.0) or 0.0),
-            "dcr": float(c.get("utilisation", 0.0) or 0.0),
-            "note": str(c.get("note", "")),
-        }
-        for c in m.get("checks", [])
-    ]
+    """Every check of one member with its demand, capacity, combination and basis."""
+    m = design_results.one_member(ctx, values["memberId"])
+    rows = _check_rows(m)
     return result(
-        summary={"member": str(m.get("member", "")), "checks": len(rows)},
+        summary={
+            "member": m["member"],
+            "type": m.get("type"),
+            "checks": len(rows),
+            "failing": sum(r["status"] == "Fail" for r in rows),
+            "utilisation": m["utilisation"],
+            "governing": m["governingCheck"].get("name"),
+        },
         tables=[
             table(
-                f"Detailed checks: {m.get('member')}",
+                f"Checks of {m['member']}",
                 [
                     ("check", "Check"),
                     ("demand", "Demand"),
                     ("capacity", "Capacity"),
+                    ("unit", "Unit"),
                     ("dcr", "DCR"),
+                    ("status", "Status"),
+                    ("combination", "Combination"),
                     ("note", "Basis"),
                 ],
                 rows,
             )
         ],
-        notes=["Full per-check breakdown from saengine.design.check."],
+        notes=["Info: the check is reported and does not fail the member."]
+        if any(r["status"] == "Info" for r in rows)
+        else [],
     )
 
 
@@ -731,53 +971,40 @@ def check_details(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     "femCode.redesignSuggestions",
     "Redesign Suggestions",
     part="fem",
-    fields=[],
+    fields=[number("thresholdDcr", "List members above DCR", 0.95, min=0.1, max=2.0)],
     requires_project=True,
 )
 def redesign_suggestions(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Generate actionable section/rebar adjustment suggestions for failing or over-stressed members."""
-    res = _design_run(ctx)
+    """The members that fail or are near their limit, with what usually helps for the check
+    that governs each one."""
+    limit = values["thresholdDcr"]
     rows = []
-    for m in res.get("members", []):
-        u = float(m.get("utilisation", 0.0))
-        if u > 0.95:
-            gov = str((m.get("governingCheck") or {}).get("name", "capacity"))
-            suggestion = (
-                "Increase stirrup legs/spacing"
-                if "shear" in gov.lower()
-                else "Increase longitudinal steel or section depth (+50 mm)"
-            )
-            rows.append(
-                {
-                    "member": str(m.get("member", "")),
-                    "utilisation": u,
-                    "governing": gov,
-                    "suggestion": suggestion,
-                }
-            )
+    for r in _governing_rows(design_results.members(ctx)):
+        if r["ok"] and r["utilisation"] <= limit:
+            continue
+        name = str(r["governing"] or "")
+        advice = next(
+            (text for pattern, text in _REMEDIES if re.search(pattern, name, re.IGNORECASE)),
+            "Read the basis of this check in Check Details.",
+        )
+        rows.append({**r, "suggestion": advice})
     return result(
-        summary={"suggestions": len(rows)},
+        summary={"suggestions": len(rows), "failing": sum(not r["ok"] for r in rows)},
         tables=[
             table(
-                "Member redesign recommendations",
-                [
-                    ("member", "Member"),
-                    ("utilisation", "DCR"),
-                    ("governing", "Governing"),
-                    ("suggestion", "Recommendation"),
-                ],
-                rows
-                or [
-                    {
-                        "member": "None",
-                        "utilisation": 0.0,
-                        "governing": "-",
-                        "suggestion": "All members below 0.95 DCR",
-                    }
-                ],
+                "What to change",
+                [*GOVERNING_COLUMNS, ("suggestion", "What usually helps")],
+                rows,
             )
         ],
-        notes=["Targets members with DCR > 0.95."],
+        notes=[
+            (
+                "General advice by the kind of check. Design Reinforcement works out the bars that "
+                "pass, and Iterate Sizes the sections."
+            )
+        ]
+        if rows
+        else [f"All members pass and none is above {limit:g}."],
     )
 
 
@@ -789,22 +1016,55 @@ def redesign_suggestions(ctx: FeatureContext, values: dict[str, Any]) -> dict[st
     requires_project=True,
 )
 def check_log(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Write an auditable design check execution log JSON to 08 FEM/exports/."""
-    res = _design_run(ctx)
-    members = res.get("members", [])
-    log_data = {
-        "membersChecked": len(members),
-        "passing": sum(1 for m in members if m.get("ok")),
-        "failing": sum(1 for m in members if not m.get("ok")),
+    """Write a log of the design checks (time, code pack, every member with its governing check)
+    to 08 FEM/exports."""
+    from datetime import datetime
+
+    rows = _governing_rows(design_results.members(ctx))
+    with in_force(ctx.root):
+        pack = str(code_context.code_name())
+    kinds = []
+    for kind in dict.fromkeys(r["kind"] for r in rows):
+        found = [r for r in rows if r["kind"] == kind]
+        kinds.append(
+            {
+                "kind": kind,
+                "members": len(found),
+                "failing": sum(not r["ok"] for r in found),
+                "maxUtilisation": found[0]["utilisation"],
+                "worstMember": found[0]["member"],
+                "governing": found[0]["governing"],
+            }
+        )
+    head = {
+        "written": datetime.now(UTC).isoformat(timespec="seconds"),
+        "codePack": pack,
+        "membersChecked": len(rows),
+        "passing": sum(r["ok"] for r in rows),
+        "failing": sum(not r["ok"] for r in rows),
     }
-    path = export_fem_file(ctx, "design-check-log.json", format_json(log_data))
-    rows = [{"item": k, "value": str(v)} for k, v in log_data.items()]
+    finite = [
+        {**r, "utilisation": r["utilisation"] if math.isfinite(r["utilisation"]) else None}
+        for r in rows
+    ]
+    path = export_fem_file(ctx, "design-check-log.json", format_json({**head, "members": finite}))
     return result(
-        summary={**log_data, "logPath": str(path)},
+        summary={**head, "logPath": str(path)},
         tables=[
-            table("Design check execution log", [("item", "Metric"), ("value", "Value")], rows)
+            table(
+                "Checks by kind of member",
+                [
+                    ("kind", "Kind"),
+                    ("members", "Members"),
+                    ("failing", "Failing"),
+                    ("maxUtilisation", "Highest DCR"),
+                    ("worstMember", "Member"),
+                    ("governing", "Governing check"),
+                ],
+                kinds,
+            )
         ],
-        notes=[f"Audit log written to {path}"],
+        notes=[f"Log with every member written to {path}"],
     )
 
 
@@ -816,29 +1076,45 @@ def check_log(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=False,
 )
 def assumption_register(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Record active design assumptions (effective stiffness, strength basis, cover, aggregate)."""
+    """The basis of the strength checks as the code pack in force states it, and the project
+    settings that go with it."""
     settings = load_settings(ctx)
+    titles = {
+        "basis": "Design method",
+        "phi": "Strength reduction factor",
+        "beam_shear": "Beam shear strength",
+        "axial_cap": "Largest axial compression",
+    }
     with in_force(ctx.root):
         basis = design_check.strength_basis()
-    rows = [{"assumption": str(k), "value": str(v)} for k, v in basis.items()]
+        pack = str(code_context.code_name())
+    rows = [{"assumption": "Design code", "value": pack, "source": "Project settings"}]
+    rows += [
+        {
+            "assumption": titles.get(key, _spaced(key.replace("_", " "))),
+            "value": re.sub(r"^\((.*)\)$", r"\1", str(value).strip()),
+            "source": "Code pack",
+        }
+        for key, value in basis.items()
+        if str(value).strip()
+    ]
+    aggregate = getattr(getattr(settings, "construction", None), "aggregate", None)
     rows.append(
         {
             "assumption": "Aggregate type",
-            "value": str(
-                getattr(getattr(settings, "construction", None), "aggregate", "siliceous")
-            ),
+            "value": str(getattr(aggregate, "value", aggregate)) if aggregate else "Not set",
+            "source": "Project settings",
         }
     )
     return result(
-        summary={"assumptionsRecorded": len(rows)},
+        summary={"assumptionsRecorded": len(rows), "codePack": pack},
         tables=[
             table(
                 "Design assumption register",
-                [("assumption", "Assumption"), ("value", "Setting")],
+                [("assumption", "Assumption"), ("value", "Setting"), ("source", "From")],
                 rows,
             )
         ],
-        notes=["Captures engineering basis governing member capacity checks."],
     )
 
 
@@ -847,10 +1123,8 @@ def assumption_register(ctx: FeatureContext, values: dict[str, Any]) -> dict[str
     "Reviewer Notes",
     part="fem",
     fields=[
-        text("reviewer", "Reviewer name", "Senior Reviewer"),
-        text(
-            "comment", "Review note", "Verified governing column interaction and beam shear checks."
-        ),
+        text("reviewer", "Reviewer name", ""),
+        text("comment", "Review note", ""),
         select(
             "status",
             "Review decision",
@@ -869,12 +1143,13 @@ def reviewer_notes(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     import json
     from datetime import datetime
 
-    res = _design_run(ctx)
-    members = res.get("members", [])
-    peak_dcr = max((float(m.get("utilisation", 0.0) or 0.0) for m in members), default=0.0)
-    failing = sum(1 for m in members if not m.get("ok", True))
+    if not values["reviewer"].strip() or not values["comment"].strip():
+        raise FeatureInputError("Enter the reviewer's name and the review note to record.")
+    members = design_results.members(ctx)
+    peak_dcr = max((m["utilisation"] for m in members), default=0.0)
+    failing = sum(1 for m in members if not m["ok"])
     entry = {
-        "reviewer": values["reviewer"].strip() or "Reviewer",
+        "reviewer": values["reviewer"].strip(),
         "date": datetime.now(UTC).isoformat(timespec="seconds"),
         "membersChecked": len(members),
         "peakDcr": round(peak_dcr, 3),
@@ -922,7 +1197,7 @@ def reviewer_notes(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
                     ("status", "Status"),
                     ("comment", "Comment"),
                 ],
-                register[-20:],
+                register,
             )
         ],
         notes=[f"Review entry appended ({len(register)} total) and saved to {path}."],
@@ -933,37 +1208,33 @@ def reviewer_notes(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     "femCode.calculationTrace",
     "Calculation Trace",
     part="fem",
-    fields=[text("memberId", "Member ID (blank = first)", "")],
+    fields=[text("memberId", "Member (blank = most utilised)", "")],
     requires_project=True,
 )
 def calculation_trace(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Trace a member check back to its clause, input demands, and resistance terms."""
-    res = _design_run(ctx)
-    members = res.get("members", [])
-    mid = values["memberId"].strip()
-    m = next(
-        (x for x in members if str(x.get("member", "")) == mid), members[0] if members else None
-    )
-    if m is None:
-        raise FeatureInputError("No member checks found.")
-    rows = [
-        {
-            "check": str(c.get("name", "")),
-            "clause": str(c.get("clause") or "-"),
-            "note": str(c.get("note", "")),
-        }
-        for c in m.get("checks", [])
-    ]
+    """How each check of one member was worked out: the clause, the inputs and the terms of the
+    resistance."""
+    m = design_results.one_member(ctx, values["memberId"])
+    rows = _check_rows(m)
     return result(
-        summary={"member": str(m.get("member", "")), "tracedChecks": len(rows)},
+        summary={
+            "member": m["member"],
+            "tracedChecks": len(rows),
+            "withClause": sum(bool(r["clause"]) for r in rows),
+        },
         tables=[
             table(
-                f"Formula & clause trace: {m.get('member')}",
-                [("check", "Check"), ("clause", "Clause"), ("note", "Derivation")],
+                f"Trace of the checks of {m['member']}",
+                [
+                    ("check", "Check"),
+                    ("clause", "Clause"),
+                    ("combination", "Combination"),
+                    ("note", "Derivation"),
+                ],
                 rows,
             )
         ],
-        notes=["Provides transparent clause-level auditability for QA review."],
+        notes=["Where the clause is empty, the name or the derivation of the check names it."],
     )
 
 
@@ -971,34 +1242,107 @@ def calculation_trace(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
     "femCode.designVersionCompare",
     "Design Version Compare",
     part="fem",
-    fields=[],
+    fields=[
+        text("saveAs", "Keep this design as (blank = only compare)", ""),
+        text("compareWith", "Compare with (blank = the last kept)", ""),
+    ],
     requires_project=True,
 )
 def design_version_compare(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Fingerprint current design check results and compare against any prior snapshot."""
-    res = _design_run(ctx)
-    members = res.get("members", [])
-    digest = hashlib.sha256(
-        format_json([{"m": m.get("member"), "u": m.get("utilisation")} for m in members]).encode(
-            "utf-8"
-        )
-    ).hexdigest()[:12]
-    rows = [
-        {
-            "member": str(m.get("member", "")),
-            "utilisation": float(m.get("utilisation", 0.0)),
-            "ok": bool(m.get("ok", True)),
+    """Compare the design checks now with a design kept before: the members whose utilisation,
+    status or type changed. Give a name to keep the design of now."""
+    import json
+    from datetime import datetime
+
+    now = {
+        m["member"]: {
+            "utilisation": m["utilisation"] if math.isfinite(m["utilisation"]) else None,
+            "ok": m["ok"],
+            "type": m.get("type"),
         }
-        for m in members[:30]
-    ]
+        for m in design_results.members(ctx)
+    }
+    digest = hashlib.sha256(format_json(now).encode("utf-8")).hexdigest()[:12]
+    store = ctx.path("08 FEM/exports/design-versions.json")
+    kept: list[dict[str, Any]] = []
+    if store is not None and store.exists():
+        try:
+            kept = json.loads(store.read_text(encoding="utf-8"))
+        except ValueError as error:
+            raise FeatureInputError(
+                "08 FEM/exports/design-versions.json cannot be read: rename or remove it."
+            ) from error
+    wanted, name = values["compareWith"].strip(), values["saveAs"].strip()
+    before = next((v for v in reversed(kept) if not wanted or v["name"] == wanted), None)
+    if wanted and before is None:
+        names = ", ".join(v["name"] for v in kept) or "none"
+        raise FeatureInputError(f"No design is kept as '{wanted}'. Kept: {names}.")
+    if name in {v["name"] for v in kept}:
+        raise FeatureInputError(f"A design is already kept as '{name}': choose another name.")
+    notes, rows = [], []
+    if before is None:
+        notes.append("No design is kept yet, so there is nothing to compare with.")
+    else:
+        old = before["members"]
+        for member in [*now, *(m for m in old if m not in now)]:
+            a, b = old.get(member), now.get(member)
+            if a == b:
+                continue
+            shares = [v["utilisation"] if v else None for v in (a, b)]
+            rows.append(
+                {
+                    "member": member,
+                    "change": "Added" if a is None else "Removed" if b is None else "Changed",
+                    "typeBefore": a and a["type"],
+                    "typeNow": b and b["type"],
+                    "before": shares[0],
+                    "now": shares[1],
+                    "difference": shares[1] - shares[0] if None not in shares else None,
+                    "statusBefore": a and ("OK" if a["ok"] else "Fail"),
+                    "statusNow": b and ("OK" if b["ok"] else "Fail"),
+                }
+            )
+        rows.sort(key=lambda r: -abs(r["difference"] or 0.0))
+        notes.append(f"Compared with '{before['name']}', kept {before['date']}.")
+        if not rows:
+            notes.append("Nothing changed: every member has the same type, status and ratio.")
+    if name:
+        kept.append(
+            {
+                "name": name,
+                "date": datetime.now(UTC).isoformat(timespec="seconds"),
+                "digest": digest,
+                "members": now,
+            }
+        )
+        export_fem_file(ctx, "design-versions.json", format_json(kept))
+        notes.append(f"The design of now is kept as '{name}'.")
     return result(
-        summary={"designDigest": digest, "membersCompared": len(members)},
+        summary={
+            "designDigest": digest,
+            "comparedWith": before and before["name"],
+            "membersCompared": len(now) if before else 0,
+            "changed": len(rows) if before else None,
+            "keptVersions": len(kept),
+        },
         tables=[
             table(
-                f"Design version snapshot ({digest})",
-                [("member", "Member"), ("utilisation", "DCR"), ("ok", "OK")],
+                "Changed members",
+                [
+                    ("member", "Member"),
+                    ("change", "Change"),
+                    ("typeBefore", "Type before"),
+                    ("typeNow", "Type now"),
+                    ("before", "DCR before"),
+                    ("now", "DCR now"),
+                    ("difference", "Difference"),
+                    ("statusBefore", "Status before"),
+                    ("statusNow", "Status now"),
+                ],
                 rows,
             )
-        ],
-        notes=["SHA-256 digest enables tracking design changes across model revisions."],
+        ]
+        if before
+        else [],
+        notes=notes,
     )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any
 
 from saengine.features import (
@@ -13,11 +14,12 @@ from saengine.features import (
     number,
     result,
     select,
+    story_results,
     table,
     text,
 )
+from saengine.features import table_results as tr
 from saengine.features.fem_common import (
-    building_plan_dims_m,
     combination_pairs,
     load_bim,
     load_materials,
@@ -25,57 +27,214 @@ from saengine.features.fem_common import (
     load_settings,
     optional_osmodel,
     require_results,
-    site_params,
+    seismic_site,
+    wind_site,
 )
 from saengine.fem import combinations as fem_combos
 from saengine.fem import loads as fem_loads
 from saengine.fem import notional_loads as fem_notional
-from saengine.fem import result_tables, snow_load, story_response, thermal
+from saengine.fem import result_tables, snow_load, thermal
 from saengine.report.clauses import in_force
+
+#: The member force components of the result tables, with their units.
+FORCES = {"P": "kN", "V2": "kN", "V3": "kN", "T": "kN·m", "M2": "kN·m", "M3": "kN·m"}
+
+
+def station_forces(
+    ctx: FeatureContext, entries: list[dict[str, Any]], names: Callable[[str], bool]
+) -> list[dict[str, Any]]:
+    """The least and greatest forces at each station of the members ``names`` accepts, over the
+    results in ``entries``: rows ``{"member", "station", "Pmin", "Pmax", ... "M3max"}``."""
+    stations: dict[tuple[str, float], dict[str, Any]] = {}
+    for entry in entries:
+        forces = tr.read(ctx, entry, "members")
+        signed = forces.has("M3min")
+        forces.need("Member", "Station", *(f"{f}min" if signed else f for f in FORCES))
+        for row in forces.rows:
+            name = str(row["Member"])
+            if not names(name):
+                continue
+            record = stations.setdefault(
+                (name, row["Station"]), {"member": name, "station": row["Station"]}
+            )
+            for force in FORCES:
+                low = row[f"{force}min"] if signed else row[force]
+                high = row[f"{force}max"] if signed else row[force]
+                record[f"{force}min"] = min(record.get(f"{force}min", low), low)
+                record[f"{force}max"] = max(record.get(f"{force}max", high), high)
+    return list(stations.values())
+
+
+def chosen_results(ctx: FeatureContext, table_id: str, case: str = "") -> list[dict[str, Any]]:
+    """The results a window reads: the one called ``case``, or every design combination, the
+    response spectrum ones included, when it is blank."""
+    found = tr.entries(ctx, table_id)
+    if case.strip():
+        return [tr.choose(found, case)]
+    chosen = [e for e in found if e["group"] in ("combination", "spectrum")]
+    if not chosen:
+        raise FeatureInputError(
+            "The last analysis has no design combinations. Enter a load case instead."
+        )
+    return chosen
+
+
+def unread_combinations(ctx: FeatureContext, case: str = "") -> list[str]:
+    """The note on the combinations the design run forms itself (live load arrangements, wind
+    from two directions or with torsion), which the result tables do not have. None when one
+    ``case`` is asked for."""
+    if case.strip():
+        return []
+    return result_tables.unread_combinations(
+        tr.code(e) for e in tr.entries(ctx, "members") if e["group"] == "case"
+    )
+
+
+def force_extremes(
+    ctx: FeatureContext, case: str = "", member: str = "", forces: tuple[str, ...] = tuple(FORCES)
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """The least and greatest ``forces`` of each member with the station and the result that
+    give them: rows ``{"member", "M3min", "M3minAt", "M3minBy", "M3max", ...}``, and the
+    results read. A blank ``case``: every design combination, with both sides of the response
+    spectrum ones (the engine's envelope table leaves those out). ``member``: only that one."""
+    chosen = chosen_results(ctx, "members", case)
+    wanted = member.strip()
+    extremes: dict[str, dict[str, Any]] = {}
+    for entry in chosen:
+        forces_table = tr.read(ctx, entry, "members")
+        signed = forces_table.has(f"{forces[0]}min")
+        sides = {s: [(f, f + s if signed else f) for f in forces] for s in ("min", "max")}
+        forces_table.need("Member", "Station", *(c for pairs in sides.values() for _, c in pairs))
+        for row in forces_table.rows:
+            name = str(row["Member"])
+            if wanted and name != wanted:
+                continue
+            record = extremes.setdefault(name, {"member": name})
+            for side, pairs in sides.items():
+                for force, column in pairs:
+                    value, key = float(row[column]), force + side
+                    if key not in record or (
+                        value < record[key] if side == "min" else value > record[key]
+                    ):
+                        record[key] = value
+                        record[key + "At"] = row["Station"]
+                        record[key + "By"] = tr.code(entry)
+    if not extremes:
+        raise FeatureInputError(f"The last analysis has no member called '{wanted}'.")
+    return list(extremes.values()), [tr.code(e) for e in chosen]
+
+
+def governing(row: dict[str, Any], force: str) -> dict[str, Any]:
+    """The larger side of a :func:`force_extremes` row: ``value``, ``at``, ``by``."""
+    side = "max" if abs(row[force + "max"]) >= abs(row[force + "min"]) else "min"
+    key = force + side
+    return {"value": row[key], "at": row[key + "At"], "by": row[key + "By"]}
+
+
+def applied_resultants(model: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The total load of each pattern in global axes [kN]: ``nodal`` and ``member`` (X, Y, Z;
+    a member load is its intensity times the loaded length, turned from the member's axes) and
+    ``up`` / ``side`` (the sums of the upward and the sideways parts of the single loads)."""
+    from saengine.fem.display import _elements
+
+    offsets = {e["id"]: e.get("joint_offsets") for e in model.get("elements", [])}
+    nodes = {n["id"]: n["coords"] for n in model.get("nodes", [])}
+    frames = {}
+    # The engine's own axes; older models write the element type in another case.
+    known = [{**e, "type": "ElasticBeamColumn"} for e in model.get("elements", [])]
+    for e in _elements({**model, "elements": known}):
+        rigid = [float(v) for v in offsets.get(e.id) or [0.0] * 6]
+        start = [float(c) + d for c, d in zip(nodes[e.i], rigid[:3], strict=True)]
+        end = [float(c) + d for c, d in zip(nodes[e.j], rigid[3:], strict=True)]
+        # The rigid ends carry no load: the analysis loads the length between them.
+        frames[e.id] = (e.axes, math.dist(start, end))
+    out: dict[str, dict[str, Any]] = {}
+    for pattern in model.get("load_patterns", []):
+        nodal, member, up, side = [0.0] * 3, [0.0] * 3, 0.0, 0.0
+        loads = [
+            (nodal, (load.get("forces") or [])[:3]) for load in pattern.get("nodal_loads") or []
+        ]
+        lost = 0
+        for load in pattern.get("element_loads") or []:
+            if load.get("element_id") not in frames:
+                lost += 1
+                continue
+            axes, length = frames[load["element_id"]]
+            local = [float(load.get(k) or 0.0) * length for k in ("wx", "wy", "wz")]
+            loads.append(
+                (member, [sum(float(axes[r][c]) * local[r] for r in range(3)) for c in range(3)])
+            )
+        for total, force in loads:
+            if len(force) < 3:
+                continue
+            for axis in range(3):
+                total[axis] += float(force[axis]) / 1000
+            up += max(float(force[2]), 0.0) / 1000
+            side += math.hypot(float(force[0]), float(force[1])) / 1000
+        out[str(pattern.get("name", ""))] = {
+            "nodal": nodal,
+            "member": member,
+            "total": [a + b for a, b in zip(nodal, member, strict=True)],
+            "up": up,
+            "side": side,
+            "notCounted": lost,
+        }
+    return out
+
+
+def _case_loads(ctx: FeatureContext) -> dict[str, dict[str, Any]]:
+    """:func:`applied_resultants` per static case code: the sum of the case's patterns."""
+    _, model = optional_osmodel(ctx)
+    if model is None:
+        raise FeatureInputError("Derive 08 FEM/model.osmodel first to read the applied loads.")
+    patterns = applied_resultants(model)
+    names = {p.get("id"): str(p.get("name", "")) for p in model.get("load_patterns", [])}
+    out = {}
+    for analysis in model.get("analyses", []):
+        used = [patterns[names[i]] for i in analysis.get("pattern_ids") or [] if i in names]
+        if not used:
+            continue
+        code = str(analysis.get("name", "")).split(":")[0].strip().upper()
+        out[code] = {
+            **{
+                k: [sum(p[k][i] for p in used) for i in range(3)]
+                for k in ("nodal", "member", "total")
+            },
+            "notCounted": sum(p["notCounted"] for p in used),
+        }
+    return out
 
 
 @feature(
     "femLoads.loadCases",
     "Load Cases",
     part="fem",
-    fields=[text("filterKind", "Case type filter (blank = all)", "")],
+    fields=[text("filterKind", "Case type or name filter (blank = all)", "")],
     requires_project=False,
 )
 def load_cases(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """List analysis load cases defined in the model or standard project load case set."""
+    """The load cases of the analysis model, with the load patterns each one applies."""
     _, model = optional_osmodel(ctx)
+    if not (model and model.get("analyses")):
+        raise FeatureInputError("Derive the analysis model first: it has the load cases.")
+    names = {p.get("id"): str(p.get("name", "")) for p in model.get("load_patterns", [])}
     filt = values["filterKind"].strip().lower()
-    if model and model.get("analyses"):
-        rows = [
-            {
-                "id": a.get("id"),
-                "name": str(a.get("name", "")),
-                "type": str(a.get("type", "Static")),
-                "patterns": len(a.get("pattern_ids") or []),
-            }
-            for a in model["analyses"]
-            if not filt
-            or filt in str(a.get("type", "")).lower()
-            or filt in str(a.get("name", "")).lower()
-        ]
-    else:
-        defaults = [
-            ("D", "Dead", "Static"),
-            ("SD", "Superimposed Dead", "Static"),
-            ("L", "Live", "Static"),
-            ("WX", "Wind X", "Static"),
-            ("WY", "Wind Y", "Static"),
-            ("EX", "Seismic X", "Static"),
-            ("EY", "Seismic Y", "Static"),
-            ("Modal", "Modal Eigen", "Modal"),
-        ]
-        rows = [
-            {"id": i + 1, "name": f"{c}: {lbl}", "type": t, "patterns": 1}
-            for i, (c, lbl, t) in enumerate(defaults)
-            if not filt or filt in t.lower() or filt in c.lower()
-        ]
+    rows = [
+        {
+            "id": a.get("id"),
+            "name": str(a.get("name", "")),
+            "type": str(a.get("type", "Static")),
+            "patterns": ", ".join(names.get(i, str(i)) for i in a.get("pattern_ids") or []),
+        }
+        for a in model["analyses"]
+        if filt in str(a.get("type", "")).lower() or filt in str(a.get("name", "")).lower()
+    ]
     return result(
-        summary={"caseCount": len(rows), "fromModel": bool(model and model.get("analyses"))},
+        summary={
+            "caseCount": len(rows),
+            "casesInModel": len(model["analyses"]),
+            "static": sum(1 for r in rows if r["type"] == "Static"),
+        },
         tables=[
             table(
                 "Load cases",
@@ -88,9 +247,7 @@ def load_cases(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
                 rows,
             )
         ],
-        notes=[
-            "Reads analyses from 08 FEM/model.osmodel when derived, else standard structural load cases."
-        ],
+        notes=[] if rows else [f"No load case has '{values['filterKind'].strip()}' in its name."],
     )
 
 
@@ -102,24 +259,26 @@ def load_cases(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=False,
 )
 def load_patterns(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Inspect load patterns and nodal/element load counts."""
+    """The load patterns of the analysis model: how many loads each has and what they add up to."""
     _, model = optional_osmodel(ctx)
-    if model and model.get("load_patterns"):
-        rows = [
+    if not (model and model.get("load_patterns")):
+        raise FeatureInputError("Derive the analysis model first: it has the load patterns.")
+    totals = applied_resultants(model)
+    rows = []
+    for p in model["load_patterns"]:
+        total = totals[str(p.get("name", ""))]["total"]
+        rows.append(
             {
                 "id": p.get("id"),
                 "name": str(p.get("name", "")),
-                "type": str(p.get("type", "Plain")),
                 "nodalLoads": len(p.get("nodal_loads") or []),
                 "elementLoads": len(p.get("element_loads") or []),
+                "fxKn": total[0],
+                "fyKn": total[1],
+                "fzKn": total[2],
             }
-            for p in model["load_patterns"]
-        ]
-    else:
-        rows = [
-            {"id": 1, "name": "D: Dead", "type": "Plain", "nodalLoads": 0, "elementLoads": 0},
-            {"id": 2, "name": "L: Live", "type": "Plain", "nodalLoads": 0, "elementLoads": 0},
-        ]
+        )
+    empty = [r["name"] for r in rows if not r["nodalLoads"] and not r["elementLoads"]]
     return result(
         summary={
             "patternCount": len(rows),
@@ -132,14 +291,17 @@ def load_patterns(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
                 [
                     ("id", "ID"),
                     ("name", "Pattern"),
-                    ("type", "Type"),
-                    ("nodalLoads", "Nodal"),
-                    ("elementLoads", "Element"),
+                    ("nodalLoads", "Nodal loads"),
+                    ("elementLoads", "Member loads"),
+                    ("fxKn", "Total Fx", "kN"),
+                    ("fyKn", "Total Fy", "kN"),
+                    ("fzKn", "Total Fz", "kN"),
                 ],
                 rows,
             )
         ],
-        notes=["Load patterns group spatial load distributions assigned to load cases."],
+        notes=["Totals in global axes, Z up: a gravity load is negative."]
+        + ([f"No loads in: {', '.join(empty)}."] if empty else []),
     )
 
 
@@ -311,7 +473,7 @@ def self_weight(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
                     ("volumeM3", "Volume", "m³"),
                     ("weightKn", "Weight", "kN"),
                 ],
-                rows[:500],
+                rows,
             )
         ],
         notes=sorted(set(notes), key=notes.index),
@@ -389,62 +551,74 @@ def combinations(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
         select(
             "component",
             "Force component",
-            [("M3", "Major moment M3"), ("V2", "Major shear V2"), ("P", "Axial force P")],
+            [
+                ("M3", "Major moment M3"),
+                ("V2", "Major shear V2"),
+                ("P", "Axial force P"),
+                ("M2", "Minor moment M2"),
+                ("V3", "Minor shear V3"),
+                ("T", "Torsion T"),
+            ],
             "M3",
-        )
+        ),
+        text("memberId", "Member (blank = every member)", ""),
+        text("caseCode", "Case or combination (blank = all design combinations)", ""),
     ],
     requires_project=True,
 )
 def envelopes(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compute min/max member force envelopes across analyzed load combinations."""
-    out_dir, model_path = require_results(ctx)
-    idx = result_tables.table_index(out_dir, model_path)
-    combo_keys = [
-        r["key"]
-        for r in idx.get("results", [])
-        if r.get("group") in ("combination", "case")
-        and any(t["id"] == "members" for t in r.get("tables", []))
-    ]
-    if not combo_keys:
-        raise FeatureInputError("Run the analysis first.")
+    """The least and greatest force of each member over the design combinations, with the
+    station and the combination that give them."""
     comp = values["component"]
-    col_idx = {"P": "P", "V2": "V2", "M3": "M3"}.get(comp, "M3")
-    env: dict[str, dict[str, Any]] = {}
-    for key in combo_keys[:12]:
-        tbl = result_tables.result_table(out_dir, model_path, key, "members")
-        cols = [c["key"] for c in tbl.get("columns", [])]
-        if col_idx not in cols:
-            continue
-        ci = cols.index(col_idx)
-        mi = cols.index("member") if "member" in cols else 0
-        for row in tbl.get("rows", []):
-            m = str(row[mi])
-            val = float(row[ci])
-            rec = env.setdefault(m, {"member": m, "maxVal": val, "minVal": val, "govCase": key})
-            if val > rec["maxVal"]:
-                rec["maxVal"] = val
-                rec["govCase"] = key
-            rec["minVal"] = min(rec["minVal"], val)
-    out_rows = list(env.values())[:50]
+    found, names = force_extremes(ctx, values["caseCode"], values["memberId"], (comp,))
+    unit = FORCES[comp]
+    rows = [
+        {
+            "member": r["member"],
+            "maxVal": r[f"{comp}max"],
+            "maxAt": r[f"{comp}maxAt"],
+            "maxCase": r[f"{comp}maxBy"],
+            "minVal": r[f"{comp}min"],
+            "minAt": r[f"{comp}minAt"],
+            "minCase": r[f"{comp}minBy"],
+        }
+        for r in found
+    ]
+    rows.sort(key=lambda r: -max(abs(r["maxVal"]), abs(r["minVal"])))
+    top = governing(next(r for r in found if r["member"] == rows[0]["member"]), comp)
     return result(
         summary={
-            "component": comp,
-            "casesEnveloped": len(combo_keys),
-            "membersEnveloped": len(env),
+            "component": f"{comp} [{unit}]",
+            "casesEnveloped": len(names),
+            "membersEnveloped": len(rows),
+            "largest": top["value"],
+            "governingMember": rows[0]["member"],
+            "governingStationM": top["at"],
+            "governingCase": top["by"],
         },
         tables=[
             table(
                 f"Force envelope ({comp})",
                 [
                     ("member", "Member"),
-                    ("maxVal", "Max"),
-                    ("minVal", "Min"),
-                    ("govCase", "Governing"),
+                    ("maxVal", "Max", unit),
+                    ("maxAt", "Max at", "m"),
+                    ("maxCase", "Max from"),
+                    ("minVal", "Min", unit),
+                    ("minAt", "Min at", "m"),
+                    ("minCase", "Min from"),
                 ],
-                out_rows,
+                rows,
             )
         ],
-        notes=["Envelopes computed from analyzed static and combination member force tables."],
+        notes=[
+            "Tension and sagging are positive. The largest force is listed first.",
+            f"Read from: {names[0]}."
+            if len(names) == 1
+            else f"{len(names)} design combinations, with both signs of the response spectrum "
+            "ones.",
+            *unread_combinations(ctx, values["caseCode"]),
+        ],
     )
 
 
@@ -838,9 +1012,9 @@ def notional_loads(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     requires_project=False,
 )
 def wind_pressure_loads(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Convert site wind velocity pressure and pressure coefficients into MWFRS facade pressures."""
+    """The design wind pressures on the walls and the roof zones of a building at the site."""
     settings = load_settings(ctx)
-    _, _, vb, _, imp, exp = site_params(settings)
+    vb, imp, exp = wind_site(settings)
     with in_force(ctx.root):
         qz = fem_loads.velocity_pressure(values["heightM"], vb, exp, imp)
         gf = fem_loads.gust_factor(values["heightM"], exp)
@@ -848,22 +1022,43 @@ def wind_pressure_loads(ctx: FeatureContext, values: dict[str, Any]) -> dict[str
             values["heightM"], values["depthM"], values["widthM"], vb, exp, imp
         )
     rows = [
-        {"zone": k, "pressureKpa": v}
-        for k, v in (mwfrs or {}).items()
-        if isinstance(v, (int, float))
+        {
+            "zone": s["surface"],
+            "fromM": s["from_m"],
+            "toM": s["to_m"],
+            "cp": s["Cp"],
+            "suctionInsideKpa": s["pPos_kPa"],
+            "pressureInsideKpa": s["pNeg_kPa"],
+        }
+        for s in (mwfrs or {}).get("surfaces", [])
     ]
+    summary = {"qzRoofKpa": qz, "gustFactor": gf, "windSpeedMS": vb, "exposure": exp}
+    if mwfrs:
+        summary["internalCoefficient"] = mwfrs["GCpi"]
     return result(
-        summary={"qzRoofKpa": qz, "gustFactor": gf, "windSpeedMS": vb, "exposure": exp},
+        summary=summary,
         tables=[
             table(
-                "MWFRS wind pressure breakdown",
-                [("zone", "Term"), ("pressureKpa", "Value")],
-                rows or [{"zone": "qz(H)", "pressureKpa": qz}],
+                "Wind pressures on the surfaces",
+                [
+                    ("zone", "Surface"),
+                    ("fromM", "From windward edge", "m"),
+                    ("toM", "To", "m"),
+                    ("cp", "Cp"),
+                    ("suctionInsideKpa", "p with suction inside", "kPa"),
+                    ("pressureInsideKpa", "p with pressure inside", "kPa"),
+                ],
+                rows,
             )
         ],
         notes=[
-            "Computed from site wind speed, exposure, and importance factor in active code pack."
-        ],
+            (
+                "Positive pushes on the surface, negative pulls away from it. The wall on the wind "
+                "side has the pressure at roof height, its largest."
+            )
+        ]
+        if rows
+        else ["The code pack has no pressure coefficients for whole buildings."],
     )
 
 
@@ -881,7 +1076,7 @@ def wind_pressure_loads(ctx: FeatureContext, values: dict[str, Any]) -> dict[str
 def seismic_static_loads(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Compute equivalent static base shear V and vertical distribution Fi by storey."""
     settings = load_settings(ctx)
-    sc, z_val, _, r_fac, imp, _ = site_params(settings)
+    sc, z_val, r_fac, imp = seismic_site(settings)
     sys_id = str(getattr(getattr(settings, "seismic", None), "system", None) or "rcSmf")
     n_st = int(values["storeys"])
     h_st = values["heightM"] / n_st
@@ -1055,58 +1250,65 @@ def live_load_reduction(ctx: FeatureContext, values: dict[str, Any]) -> dict[str
     fields=[
         number("sdKpa", "Superimposed dead SD", 1.5, unit="kPa", min=0.0),
         number("liveKpa", "Floor live load L", 2.5, unit="kPa", min=0.0),
+        number("areaM2", "Floor area without a building model", 216.0, unit="m²", min=0.0),
     ],
     requires_project=False,
 )
 def storey_load_assign(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Tabulate floor area loads across project storeys using BIM floor areas."""
+    """The floor load of each storey: the slabs' own area, less their openings, times the
+    superimposed dead and the live load entered."""
     bim = load_bim(ctx)
-    w_x, d_y = building_plan_dims_m(bim)
-    area = w_x * d_y
-    stories = getattr(bim, "stories", None) or []
-    rows = []
-    if stories:
-        for s in stories:
-            elev = float(getattr(s, "elevation", 0.0) or 0.0)
-            if elev <= 0:
-                continue
-            rows.append(
-                {
-                    "storey": str(getattr(s, "name", "")),
-                    "areaM2": area,
-                    "sdKn": area * values["sdKpa"],
-                    "liveKn": area * values["liveKpa"],
-                }
-            )
-    if not rows:
-        rows = [
-            {
-                "storey": "Typical Floor",
-                "areaM2": area,
-                "sdKn": area * values["sdKpa"],
-                "liveKn": area * values["liveKpa"],
-            }
-        ]
+    areas: dict[float, float] = {}
+    if bim is not None:
+        level_of = {}
+        for el in bim.elements:
+            if el.kind == "slab":
+                level_of[el.id] = round(float(el.elevation), 1)
+                areas[level_of[el.id]] = (
+                    areas.get(level_of[el.id], 0.0) + _polygon_area_mm2(el.boundary) / 1e6
+                )
+        for hole in bim.additions.slabOpenings:
+            if hole.host in level_of:
+                areas[level_of[hole.host]] -= float(hole.xDim) * float(hole.yDim) / 1e6
+        if not areas:
+            raise FeatureInputError("The building model has no slabs to load.")
+    names = {round(float(s.elevation), 1): str(s.name) for s in getattr(bim, "stories", None) or []}
+    if not areas:
+        areas, names = {0.0: values["areaM2"]}, {0.0: "One floor"}
+    rows = [
+        {
+            "storey": names.get(level, f"{level / 1000:g} m"),
+            "areaM2": area,
+            "sdKn": area * values["sdKpa"],
+            "liveKn": area * values["liveKpa"],
+        }
+        for level, area in sorted(areas.items())
+    ]
     return result(
         summary={
             "storeys": len(rows),
-            "floorAreaM2": area,
+            "floorAreaM2": sum(r["areaM2"] for r in rows),
             "totalSdKn": sum(r["sdKn"] for r in rows),
             "totalLiveKn": sum(r["liveKn"] for r in rows),
         },
         tables=[
             table(
-                "Storey area load assignment",
+                "Storey floor loads",
                 [
                     ("storey", "Storey"),
-                    ("areaM2", "Area", "m²"),
+                    ("areaM2", "Slab area", "m²"),
                     ("sdKn", "SD", "kN"),
                     ("liveKn", "Live", "kN"),
                 ],
                 rows,
             )
         ],
-        notes=["Summarizes uniform gravity load totals across building floor levels."],
+        notes=[
+            "Areas of the slabs in the building model. The loads entered here are a trial: the "
+            "analysis uses those of Project Settings and the floor plan."
+            if bim is not None
+            else "No building model: the area entered here is used."
+        ],
     )
 
 
@@ -1114,41 +1316,74 @@ def storey_load_assign(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
     "femLoads.totalLoadCheck",
     "Total Load Check",
     part="fem",
-    fields=[text("caseCode", "Static case code", "D")],
+    fields=[
+        text("caseCode", "Static case code", "D"),
+        number("tolerancePct", "Imbalance tolerance", 1.0, unit="%", min=0.01),
+    ],
     requires_project=True,
 )
 def total_load_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compare total applied nodal/element load against sum of support reactions in 08 FEM/model.results."""
+    """The loads applied in one static case against the sum of its support reactions."""
     out_dir, model_path = require_results(ctx)
-    resp = story_response.story_response(out_dir, model_path)
-    code = values["caseCode"].strip().upper()
-    case = next(
-        (c for c in resp.get("cases", []) if str(c.get("label", "")).upper().startswith(code)), None
-    )
-    if case is None:
-        raise FeatureInputError(f"Case {code!r} not found in 08 FEM/model.results.")
-    base = case.get("baseReaction") or {}
-    rx, ry, rz = (
-        float(base.get("fxKn", 0.0)),
-        float(base.get("fyKn", 0.0)),
-        float(base.get("fzKn", 0.0)),
-    )
-    rows = [{"case": case.get("label", code), "rxKn": rx, "ryKn": ry, "rzKn": rz}]
+    case = story_results.find(story_results.view(out_dir, model_path)["cases"], values["caseCode"])
+    reaction = case["baseReaction"]
+    if case["kind"] != "static" or not reaction:
+        raise FeatureInputError(f"{case['label']} is not a static case with reactions.")
+    loads = _case_loads(ctx).get(case["code"].upper())
+    if loads is None:
+        raise FeatureInputError(f"The analysis model has no loads for {case['label']}.")
+    reactions = [reaction[k] for k in ("fxKn", "fyKn", "fzKn")]
+    rows = [
+        {
+            "direction": axis,
+            "nodalKn": loads["nodal"][i],
+            "memberKn": loads["member"][i],
+            "appliedKn": loads["total"][i],
+            "reactionKn": reactions[i],
+            "differenceKn": loads["total"][i] + reactions[i],
+        }
+        for i, axis in enumerate("XYZ")
+    ]
+    size = max(abs(v) for v in loads["total"])
+    if size < 1e-3:
+        raise FeatureInputError(f"{case['label']} applies no net load, so there is no balance.")
+    imbalance = 100.0 * max(abs(r["differenceKn"]) for r in rows) / size
+    ok = imbalance <= values["tolerancePct"]
     return result(
-        summary={"case": case.get("label", code), "rxKn": rx, "ryKn": ry, "rzKn": rz},
+        summary={
+            "case": case["label"],
+            "rxKn": reactions[0],
+            "ryKn": reactions[1],
+            "rzKn": reactions[2],
+            "imbalancePct": imbalance,
+            "status": "OK" if ok else "Fail",
+        },
         tables=[
             table(
-                "Total base reaction equilibrium",
+                f"Applied loads and reactions: {case['label']}",
                 [
-                    ("case", "Case"),
-                    ("rxKn", "ΣRx", "kN"),
-                    ("ryKn", "ΣRy", "kN"),
-                    ("rzKn", "ΣRz", "kN"),
+                    ("direction", "Direction"),
+                    ("nodalKn", "Joint loads", "kN"),
+                    ("memberKn", "Member loads", "kN"),
+                    ("appliedKn", "Applied", "kN"),
+                    ("reactionKn", "Reaction", "kN"),
+                    ("differenceKn", "Applied + reaction", "kN"),
                 ],
                 rows,
             )
         ],
-        notes=["Verifies global static equilibrium between applied loads and support reactions."],
+        notes=["Loads and reactions act against each other: together they are zero."],
+        problems=[]
+        if ok
+        else [
+            f"The loads and the reactions differ by {imbalance:.2f} % of the load."
+            + (
+                f" {loads['notCounted']} member loads are on shells or unknown members and are "
+                "not counted."
+                if loads["notCounted"]
+                else ""
+            ),
+        ],
     )
 
 
@@ -1160,39 +1395,68 @@ def total_load_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
     requires_project=True,
 )
 def load_balance(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Check force balance across all solved static load cases in 08 FEM/model.results."""
+    """The loads applied in each static case against the base reactions, in X, Y and Z."""
     out_dir, model_path = require_results(ctx)
-    resp = story_response.story_response(out_dir, model_path)
+    loads = _case_loads(ctx)
     rows = []
-    for c in resp.get("cases", []):
-        if c.get("group") != "case":
+    for case in story_results.view(out_dir, model_path)["cases"]:
+        reaction, applied = case["baseReaction"], loads.get(case["code"].upper())
+        if case["kind"] != "static" or not reaction or applied is None:
             continue
-        b = c.get("baseReaction") or {}
+        total = applied["total"]
+        gap = max(
+            abs(a + reaction[k]) for a, k in zip(total, ("fxKn", "fyKn", "fzKn"), strict=True)
+        )
+        size = max(map(abs, total))
+        loaded = size > 1e-3
         rows.append(
             {
-                "case": str(c.get("label", "")),
-                "vxKn": float(b.get("fxKn", 0.0)),
-                "vyKn": float(b.get("fyKn", 0.0)),
-                "vzKn": float(b.get("fzKn", 0.0)),
+                "case": case["label"],
+                "appliedXKn": total[0],
+                "appliedYKn": total[1],
+                "appliedZKn": total[2],
+                "rxKn": reaction["fxKn"],
+                "ryKn": reaction["fyKn"],
+                "rzKn": reaction["fzKn"],
+                "imbalancePct": 100.0 * gap / size if loaded else None,
+                "ok": 100.0 * gap / size <= values["tolerancePct"] if loaded else None,
             }
         )
     if not rows:
         raise FeatureInputError("No static case reactions available in 08 FEM/model.results.")
+    checked = [r for r in rows if r["ok"] is not None]
+    worst = max(checked, key=lambda r: r["imbalancePct"], default=None)
     return result(
-        summary={"casesChecked": len(rows), "tolerancePct": values["tolerancePct"]},
+        summary={
+            "casesChecked": len(checked),
+            "outOfBalance": sum(not r["ok"] for r in checked),
+            "worstImbalancePct": worst and worst["imbalancePct"],
+            "worstCase": worst and worst["case"],
+            "tolerancePct": values["tolerancePct"],
+        },
         tables=[
             table(
-                "Global reaction balance per case",
+                "Applied loads and base reactions",
                 [
                     ("case", "Case"),
-                    ("vxKn", "Rx", "kN"),
-                    ("vyKn", "Ry", "kN"),
-                    ("vzKn", "Rz", "kN"),
+                    ("appliedXKn", "Applied X", "kN"),
+                    ("appliedYKn", "Applied Y", "kN"),
+                    ("appliedZKn", "Applied Z", "kN"),
+                    ("rxKn", "Rx", "kN"),
+                    ("ryKn", "Ry", "kN"),
+                    ("rzKn", "Rz", "kN"),
+                    ("imbalancePct", "Imbalance", "%"),
+                    ("ok", "OK"),
                 ],
                 rows,
             )
         ],
-        notes=["Confirms orthogonal reaction components match expected load directions."],
+        notes=[
+            (
+                "The imbalance is the largest difference as a share of the case's largest load. "
+                "A case without a net force (torsion only) is listed, not judged."
+            )
+        ],
     )
 
 
@@ -1204,47 +1468,63 @@ def load_balance(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=True,
 )
 def applied_load_audit(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """List every load pattern with nodal and element load counts and magnitudes."""
+    """The loads of every pattern: their number, and the joint and member loads added up."""
     _, model = optional_osmodel(ctx)
     if model is None:
         raise FeatureInputError("Derive 08 FEM/model.osmodel first to audit applied loads.")
-    rows = []
+    totals = applied_resultants(model)
+    rows, problems = [], []
     for p in model.get("load_patterns", []):
-        nodal_sum = sum(
-            abs(float(nl.get("fz", 0.0)))
-            + abs(float(nl.get("fx", 0.0)))
-            + abs(float(nl.get("fy", 0.0)))
-            for nl in (p.get("nodal_loads") or [])
-        )
-        elem_sum = sum(
-            abs(float(el.get("wz", 0.0))) + abs(float(el.get("wy", 0.0)))
-            for el in (p.get("element_loads") or [])
-        )
+        name = str(p.get("name", ""))
+        loads = totals[name]
         rows.append(
             {
-                "pattern": str(p.get("name", "")),
+                "pattern": name,
                 "nodalCount": len(p.get("nodal_loads") or []),
                 "elementCount": len(p.get("element_loads") or []),
-                "nodalSumKn": nodal_sum / 1000.0,
-                "elemIntensitySumKnM": elem_sum / 1000.0,
+                "nodalZKn": loads["nodal"][2],
+                "memberZKn": loads["member"][2],
+                "fxKn": loads["total"][0],
+                "fyKn": loads["total"][1],
+                "fzKn": loads["total"][2],
             }
         )
+        if loads["notCounted"]:
+            problems.append(
+                f"{name}: {loads['notCounted']} loads on members the model does not have as "
+                "frames; they are not in the totals."
+            )
     return result(
-        summary={"patternsAudited": len(rows), "totalNodalKn": sum(r["nodalSumKn"] for r in rows)},
+        summary={
+            "patternsAudited": len(rows),
+            "patternsWithoutLoads": sum(
+                1 for r in rows if not r["nodalCount"] and not r["elementCount"]
+            ),
+            "largestGravityKn": min((r["fzKn"] for r in rows), default=0.0),
+        },
         tables=[
             table(
                 "Applied load pattern audit",
                 [
                     ("pattern", "Pattern"),
-                    ("nodalCount", "Nodal"),
-                    ("elementCount", "Element"),
-                    ("nodalSumKn", "Σ|F_nodal|", "kN"),
-                    ("elemIntensitySumKnM", "Σ|w_elem|", "kN/m"),
+                    ("nodalCount", "Joint loads"),
+                    ("elementCount", "Member loads"),
+                    ("nodalZKn", "Joint Fz", "kN"),
+                    ("memberZKn", "Member Fz", "kN"),
+                    ("fxKn", "Total Fx", "kN"),
+                    ("fyKn", "Total Fy", "kN"),
+                    ("fzKn", "Total Fz", "kN"),
                 ],
                 rows,
             )
         ],
-        notes=["Audits all nodal and distributed element loads in 08 FEM/model.osmodel."],
+        notes=[
+            (
+                "Totals in global axes, Z up. A member load counts as its intensity times the length "
+                "between the rigid ends."
+            )
+        ],
+        problems=problems,
     )
 
 
@@ -1279,6 +1559,18 @@ def load_direction_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[st
         if p.type in ("Dead", "SuperDead", "Live", "RoofLive"):
             gravity.add(p.id)
     rows = lc.audit_directions(model, gravity, lateral)
+    totals = applied_resultants(model)
+    meshed = []
+    for r in rows:
+        loads = totals[r["pattern"]]
+        r["netX"], r["netY"], r["netZ"] = loads["total"]
+        down = loads["up"] - loads["total"][2]
+        stray = (loads["up"] + loads["side"]) / down if down > 1e-9 else math.inf
+        # A slab mesh hands some joints a small upward force; it is wrong only when the stray
+        # forces are a real part of the load.
+        if r["kind"] == "gravity" and r["status"] == "FAIL" and stray <= lc.LEAKAGE_WARN:
+            r["status"] = "PASS"
+            meshed.append(f"{r['pattern']} ({100 * stray:.2f} %)")
     failed = [r for r in rows if r["status"] == "FAIL"]
     warned = [r for r in rows if r["status"] == "WARN"]
     return result(
@@ -1296,9 +1588,9 @@ def load_direction_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[st
                     ("pattern", "Pattern"),
                     ("kind", "Kind"),
                     ("entries", "Loads"),
-                    ("netX", "Net Fx", "N"),
-                    ("netY", "Net Fy", "N"),
-                    ("netZ", "Net Fz", "N"),
+                    ("netX", "Net Fx", "kN"),
+                    ("netY", "Net Fy", "kN"),
+                    ("netZ", "Net Fz", "kN"),
                     ("worstOffAxis", "Largest off-axis share"),
                     ("flagged", "Flagged"),
                     ("first", "First flagged"),
@@ -1308,14 +1600,21 @@ def load_direction_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[st
             )
         ],
         notes=[
-            (
-                "Member loads are distributed loads per metre: their net is the sum of the "
-                "intensities, a direction check, not the total force."
-            ),
+            "The net force counts each member load over its loaded length.",
             (
                 f"Tolerances (SAEngine practice): an off-axis share above {lc.LEAKAGE_WARN:g} warns, "
                 f"above {lc.LEAKAGE_FAIL:g} fails; a gravity load pointing up fails. Patterns of "
                 "other kinds (temperature, user Other) are listed, not judged."
+            ),
+            *(
+                [
+                    "Flagged joints with small upward or sideways forces come from the slab mesh; "
+                    "they pass where they add up to a negligible share of the load: "
+                    + ", ".join(meshed)
+                    + "."
+                ]
+                if meshed
+                else []
             ),
         ],
     )

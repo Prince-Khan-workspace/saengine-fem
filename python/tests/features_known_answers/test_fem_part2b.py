@@ -185,8 +185,8 @@ def test_fem_pushover_pattern_uniform_pattern() -> None:
 
 def test_fem_pushover_pattern_update_spectrum() -> None:
     # Te = 0.8 / sqrt(0.25) = 1.6 s
-    # Default pack (BNBC 2020, SD: S=1.35, TC=0.8, TD=2.0; Dhaka Z=0.18):
-    # Sa(1.6) = 2.5 * 1.35 * (0.8 / 1.6) * 0.18 = 0.30375 g
+    # Default pack (BNBC 2020, SD: S=1.35, TC=0.8, TD=2.0; Dhaka Z=0.20):
+    # Sa(1.6) = (2/3) * 2.5 * 1.35 * (0.8 / 1.6) * 0.20 = 0.225 g
     res = features.run(
         "femPushoverPattern.updateSpectrum",
         None,
@@ -194,7 +194,7 @@ def test_fem_pushover_pattern_update_spectrum() -> None:
     )
     assert res["problems"] == []
     assert res["summary"]["elongatedPeriodS"] == pytest.approx(1.6, rel=0.01)
-    assert res["summary"]["updatedSaG"] == pytest.approx(0.30375, rel=0.01)
+    assert res["summary"]["updatedSaG"] == pytest.approx(0.225, rel=0.01)
 
 
 def test_fem_pushover_pattern_vector_overlay() -> None:
@@ -296,19 +296,19 @@ def test_fem_seismic_redundancy_factor() -> None:
 
 
 def test_fem_seismic_response_spectrum() -> None:
-    # Default pack (BNBC 2020, Dhaka Z=0.18, SD: S=1.35, TB=0.2, TC=0.8, TD=2.0, R=8, I=1):
-    # Plateau elastic Sa = 2.5 * 1.35 * 0.18 = 0.6075 g; design Cs = (2/3) * 0.6075 * (1/8) = 0.050625 g
+    # Default pack (BNBC 2020, Dhaka Z=0.20, SD: S=1.35, TB=0.2, TC=0.8, TD=2.0, R=8, I=1):
+    # Plateau elastic Sa = (2/3) * 2.5 * 1.35 * 0.20 = 0.45 g; design Cs = 0.45 * (1/8) = 0.05625 g
     res = features.run("femSeismic.responseSpectrum", None, {"damping": 0.05})
     assert res["problems"] == []
-    assert res["summary"]["peakSaG"] == pytest.approx(0.6075, rel=0.01)
+    assert res["summary"]["peakSaG"] == pytest.approx(0.45, rel=0.01)
     row_plateau = _row_by(res, "periodS", 0.4)
-    assert row_plateau["elasticSaG"] == pytest.approx(0.6075, rel=0.01)
-    assert row_plateau["designCs"] == pytest.approx(0.050625, rel=0.01)
+    assert row_plateau["elasticSaG"] == pytest.approx(0.45, rel=0.01)
+    assert row_plateau["designCs"] == pytest.approx(0.05625, rel=0.01)
 
 
 def test_fem_seismic_seismic_coefficient() -> None:
     # Ta = 0.0466 * 20^0.9 = 0.6907 s (in plateau [0.2, 0.8])
-    # Cs = (2/3) * 0.18 * (1/8) * (2.5 * 1.35) = 0.050625 -> V = 0.050625 * 10000 = 506.25 kN
+    # Cs = (2/3) * 0.20 * (1/8) * (2.5 * 1.35) = 0.05625 -> V = 0.05625 * 10000 = 562.5 kN
     res = features.run(
         "femSeismic.seismicCoefficient",
         None,
@@ -316,18 +316,18 @@ def test_fem_seismic_seismic_coefficient() -> None:
     )
     assert res["problems"] == []
     assert res["summary"]["periodS"] == pytest.approx(0.6907, rel=0.01)
-    assert res["summary"]["cs"] == pytest.approx(0.050625, rel=0.01)
-    assert res["summary"]["baseShearKn"] == pytest.approx(506.25, rel=0.01)
+    assert res["summary"]["cs"] == pytest.approx(0.05625, rel=0.01)
+    assert res["summary"]["baseShearKn"] == pytest.approx(562.5, rel=0.01)
 
 
 def test_fem_seismic_spectrum_compare() -> None:
-    # Plateau T=0.5 s: elasticSaG = 0.6075 g, designCsG = 0.050625 g, reductionRatio = 12.0
+    # Plateau T=0.5 s: elasticSaG = 0.45 g, designCsG = 0.05625 g, reductionRatio = 8.0
     res = features.run("femSeismic.spectrumCompare", None, {"damping": 0.05})
     assert res["problems"] == []
     row = _row_by(res, "periodS", 0.5)
-    assert row["elasticSaG"] == pytest.approx(0.6075, rel=0.01)
-    assert row["designCsG"] == pytest.approx(0.050625, rel=0.01)
-    assert row["reductionRatio"] == pytest.approx(12.0, rel=0.01)
+    assert row["elasticSaG"] == pytest.approx(0.45, rel=0.01)
+    assert row["designCsG"] == pytest.approx(0.05625, rel=0.01)
+    assert row["reductionRatio"] == pytest.approx(8.0, rel=0.01)
 
 
 def test_fem_seismic_spectrum_matching() -> None:

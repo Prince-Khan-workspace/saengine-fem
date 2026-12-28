@@ -180,14 +180,15 @@ def test_fem_nonlinear_tension_stiffening() -> None:
 
 def test_fem_design_optimisation_bar_selection() -> None:
     # Required As = 1500 mm2 in 350 mm beam width (40 mm inset):
-    # 2Ø32 gives 2 * pi * 16^2 = 1608.4954 mm2 (7.23% excess) in 1 row with clear spacing 206 mm.
+    # 2Ø32 gives 2 * pi * 16^2 = 1608.4954 mm2 (7.23% excess) in 1 row with clear spacing 206 mm;
+    # 5Ø20 is the least steel: 5 * pi * 10^2 = 1570.7963 mm2.
     res = features.run(
         "femDesignOptimisation.barSelection",
         None,
         {"requiredAsMm2": 1500.0, "beamWidthMm": 350.0},
     )
     assert res["problems"] == []
-    assert res["summary"]["lightestAreaMm2"] == pytest.approx(1608.4954, rel=0.01)
+    assert res["summary"]["lightestAreaMm2"] == pytest.approx(1570.7963, rel=0.01)
     assert res["tables"][0]["rows"][0]["bars"] == "2Ø32"
 
 

@@ -15,46 +15,102 @@ from saengine.features import (
     table,
     text,
 )
-from saengine.features.fem_common import concrete_rebar_defaults, optional_osmodel, require_results
-from saengine.fem import acceptance, hinges, nonlinear
-from saengine.report.clauses import in_force
+from saengine.features.fem_capacity import (
+    CASE,
+    CASES,
+    COMPONENT,
+    DESIGN_SHEAR_HELP,
+    OVERSTRENGTH_COLUMNS,
+    STEP,
+    PushoverRun,
+    of_member,
+    overstrength_rows,
+    pushover_run,
+    pushover_runs,
+    storey_drifts,
+    storey_mechanism_rows,
+    warnings,
+    worst_storey,
+)
+from saengine.features.fem_common import concrete_rebar_defaults
+from saengine.fem import nonlinear
 
 
-def _require_pushover(ctx: FeatureContext) -> list[dict[str, Any]]:
-    out_dir, model_path = require_results(ctx)
-    runs = acceptance.pushover_results(out_dir, model_path)
-    if not runs:
-        raise FeatureInputError("No pushover mechanism results found in 08 FEM/model.results.")
-    return runs
+def _tangents(run: PushoverRun) -> list[float]:
+    """The slope of the curve from each step to the next [kN/m]."""
+    return [float(k) for k in 1e3 * np.diff(run.shear) / np.diff(run.disp)]
+
+
+def _hinge_counts(run: PushoverRun, step: int) -> tuple[int, int]:
+    """(beam, column and wall) ends yielded by ``step``."""
+    vertical = sum(1 for e in run.yielded(step) if e.vertical)
+    return len(run.yielded(step)) - vertical, vertical
+
+
+def _mechanism(run: PushoverRun, step: int) -> str:
+    beams, columns = _hinge_counts(run, step)
+    storeys = [r["storey"] for r in storey_mechanism_rows(run, step) if r["mechanism"]]
+    if storeys:
+        return f"Column sway (soft storey) at {', '.join(storeys)}"
+    if not beams + columns:
+        return "No hinge has formed"
+    if not columns:
+        return "Beam hinges only"
+    return "Column hinges only, no full storey" if not beams else "Mixed, no storey mechanism"
 
 
 @feature(
     "femPushoverMechanism.hingeOrder",
     "Hinge Order",
     part="fem",
-    fields=[],
+    fields=[CASE],
     requires_project=True,
 )
 def hinge_order(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """List plastic hinge formation sequence across pushover steps."""
-    runs = _require_pushover(ctx)
-    first = runs[0]
-    disp = first.get("displacement") or []
-    shear = first.get("shear") or []
+    """The hinges in the order they form, with the roof displacement and base shear at each."""
+    run = pushover_run(ctx, values)
+    formed = sorted(run.yielded(run.last), key=lambda e: (e.disp, e.label))
     rows = [
-        {"step": i, "dispMm": float(d) * 1000.0, "shearKn": float(v) / 1000.0}
-        for i, (d, v) in enumerate(zip(disp, shear, strict=False))
+        {
+            "order": i,
+            "hinge": e.label,
+            "member": e.hinge.member,
+            "component": COMPONENT.get(e.hinge.component, e.hinge.component),
+            "step": e.step,
+            "dispMm": float(e.disp),
+            "shearKn": float(np.interp(e.disp, run.disp, run.shear)),
+        }
+        for i, e in enumerate(formed, 1)
     ]
     return result(
-        summary={"case": str(first.get("name", "")), "stepsRecorded": len(rows)},
+        summary={
+            "case": run.label,
+            "stepsRecorded": run.last,
+            "hingesFormed": len(rows),
+            "firstHinge": rows[0]["hinge"] if rows else None,
+        },
         tables=[
             table(
-                "Pushover yield progression steps",
-                [("step", "Step"), ("dispMm", "Δ", "mm"), ("shearKn", "V", "kN")],
-                rows[:40],
+                f"Hinges in the order they form, {run.label}",
+                [
+                    ("order", "Order"),
+                    ("hinge", "Hinge"),
+                    ("member", "Member"),
+                    ("component", "Component"),
+                    ("step", "Step"),
+                    ("dispMm", "Roof Δ", "mm"),
+                    ("shearKn", "Base shear V", "kN"),
+                ],
+                rows,
             )
         ],
-        notes=["Tracks stiffness transitions along the pushover step sequence."],
+        notes=[
+            "A hinge forms when the bars (or the steel shape) of the end section reach yield; "
+            "the displacement is interpolated between the steps."
+            if rows
+            else "No member yields in this pushover."
+        ],
+        problems=run.warnings,
     )
 
 
@@ -62,41 +118,62 @@ def hinge_order(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     "femPushoverMechanism.stepThrough",
     "Step Through",
     part="fem",
-    fields=[number("stepIndex", "Inspect push step index", 5, min=0)],
+    fields=[
+        number(
+            "stepIndex",
+            "Step (-1 = at the target displacement)",
+            -1,
+            min=-1,
+            help="-1: the step that reaches the target displacement, else the last step.",
+        ),
+        CASE,
+    ],
     requires_project=True,
 )
 def step_through(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Inspect base shear, displacement, and secant stiffness at a chosen pushover step."""
-    runs = _require_pushover(ctx)
-    first = runs[0]
-    disp = first.get("displacement") or [0.0]
-    shear = first.get("shear") or [0.0]
-    idx = min(int(values["stepIndex"]), len(disp) - 1)
-    d_m, v_n = float(disp[idx]), float(shear[idx])
-    k_sec = (v_n / 1000.0) / max(d_m, 1e-6)
-    rows = [
-        {"step": idx, "dispMm": d_m * 1000.0, "shearKn": v_n / 1000.0, "secantStiffnessKnM": k_sec}
-    ]
+    """Base shear, roof displacement, stiffness and hinges at a step of a pushover."""
+    run = pushover_run(ctx, values)
+    idx = run.step_of(values["stepIndex"])
+    disp, shear = float(run.disp[idx]), float(run.shear[idx])
+    k_sec = 1e3 * shear / disp if idx else None
+    beams, columns = _hinge_counts(run, idx)
+    worst = worst_storey(storey_drifts(run, idx))
+    row = {
+        "step": idx,
+        "dispMm": disp,
+        "shearKn": shear,
+        "secantStiffnessKnM": k_sec,
+        "beamHinges": beams,
+        "columnHinges": columns,
+        "driftPct": worst["driftPct"],
+        "storey": worst["storey"],
+    }
     return result(
         summary={
+            "case": run.label,
             "step": idx,
-            "dispMm": d_m * 1000.0,
-            "shearKn": v_n / 1000.0,
+            "dispMm": disp,
+            "shearKn": shear,
             "secantStiffnessKnPerM": k_sec,
         },
         tables=[
             table(
-                f"Step {idx} state",
+                f"State at {run.where(idx)}, {run.label}",
                 [
                     ("step", "Step"),
-                    ("dispMm", "Δ", "mm"),
-                    ("shearKn", "V", "kN"),
+                    ("dispMm", "Roof Δ", "mm"),
+                    ("shearKn", "Base shear V", "kN"),
                     ("secantStiffnessKnM", "K_sec", "kN/m"),
+                    ("beamHinges", "Beam hinges"),
+                    ("columnHinges", "Column and wall hinges"),
+                    ("driftPct", "Largest storey drift", "%"),
+                    ("storey", "at"),
                 ],
-                rows,
+                [row],
             )
         ],
-        notes=["Allows step-by-step inspection of global stiffness degradation."],
+        notes=[f"The run has steps 0 (gravity) to {run.last}."],
+        problems=run.warnings,
     )
 
 
@@ -104,41 +181,46 @@ def step_through(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     "femPushoverMechanism.animateHinges",
     "Animate Hinges",
     part="fem",
-    fields=[number("keyframes", "Animation keyframes", 12, min=3, max=50)],
+    fields=[number("keyframes", "Animation keyframes", 12, min=3, max=50), CASE],
     requires_project=True,
 )
 def animate_hinges(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Sample evenly spaced keyframes along the pushover curve for hinge rotation animation."""
-    runs = _require_pushover(ctx)
-    first = runs[0]
-    disp = np.asarray(first.get("displacement") or [0.0], dtype=float)
-    shear = np.asarray(first.get("shear") or [0.0], dtype=float)
-    n_k = int(values["keyframes"])
-    idxs = np.linspace(0, len(disp) - 1, n_k, dtype=int)
-    rows = [
-        {
-            "frame": k,
-            "step": int(idx),
-            "dispMm": float(disp[idx]) * 1000.0,
-            "shearKn": float(shear[idx]) / 1000.0,
-        }
-        for k, idx in enumerate(idxs)
-    ]
+    """Sample the pushover evenly for an animation, with the hinges formed by each frame."""
+    run = pushover_run(ctx, values)
+    steps = np.unique(np.linspace(0, run.last, int(values["keyframes"])).round().astype(int))
+    before = -1
+    rows = []
+    for k, step in enumerate(int(s) for s in steps):
+        fresh = [e.label for e in run.ends if e.step >= 0 and before < e.step <= step]
+        rows.append(
+            {
+                "frame": k,
+                "step": step,
+                "dispMm": float(run.disp[step]),
+                "shearKn": float(run.shear[step]),
+                "hinges": len(run.yielded(step)),
+                "newHinges": ", ".join(fresh),
+            }
+        )
+        before = step
     return result(
-        summary={"keyframes": len(rows)},
+        summary={"case": run.label, "keyframes": len(rows)},
         tables=[
             table(
-                "Hinge growth animation keyframes",
+                f"Hinge growth, {run.label}",
                 [
                     ("frame", "Frame"),
                     ("step", "Step"),
-                    ("dispMm", "Δ", "mm"),
-                    ("shearKn", "V", "kN"),
+                    ("dispMm", "Roof Δ", "mm"),
+                    ("shearKn", "Base shear V", "kN"),
+                    ("hinges", "Hinges formed"),
+                    ("newHinges", "New in this frame"),
                 ],
                 rows,
             )
         ],
-        notes=["Evenly samples pushover steps from elastic onset to peak deformation."],
+        notes=["A run with fewer steps than keyframes gives one frame per step."],
+        problems=run.warnings,
     )
 
 
@@ -146,37 +228,63 @@ def animate_hinges(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     "femPushoverMechanism.trackHinges",
     "Track Hinges",
     part="fem",
-    fields=[text("elementId", "Target element ID (blank = first)", "")],
+    fields=[text("elementId", "Member", "", help="Empty: the first member to yield."), CASE],
     requires_project=True,
 )
 def track_hinges(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Track assigned hinge component properties for a selected structural element."""
-    _require_pushover(ctx)
-    _, model = optional_osmodel(ctx)
-    if model is None:
-        raise FeatureInputError("Derive 08 FEM/model.osmodel to track element hinges.")
-    with in_force(ctx.root):
-        assigned = hinges.assign(model)
-    eid = values["elementId"].strip()
-    matched = [h for h in assigned if not eid or str(getattr(h, "element_id", "")) == eid]
+    """The rotation and steel strain of a member's hinges at every step of a pushover."""
+    run = pushover_run(ctx, values)
+    wanted = values["elementId"].strip()
+    if not run.ends:
+        raise FeatureInputError("The pushover model has no hinges.")
+    if wanted.isdigit():  # the number of an analysis element
+        ends = [e for e in run.ends if int(wanted) in (e.hinge.element, *e.hinge.elements)]
+        if not ends:
+            raise FeatureInputError(f"Element {wanted} has no hinge in the pushover model.")
+    elif wanted:
+        ends = of_member(run.ends, wanted, lambda e: e.hinge.member)
+    else:
+        first = min(
+            run.ends, key=lambda e: (e.step < 0, e.disp if e.step >= 0 else -e.strain.max())
+        )
+        ends = [e for e in run.ends if e.hinge.member == first.hinge.member]
     rows = [
         {
-            "hinge": getattr(h, "name", ""),
-            "element": getattr(h, "element_id", ""),
-            "component": getattr(h, "component", ""),
+            "hinge": e.label,
+            "step": i,
+            "dispMm": float(run.disp[i]),
+            "rotationMrad": float(e.rotation[i]),
+            "strainPermil": float(e.strain[i]),
+            "yielded": 0 <= e.step <= i,
         }
-        for h in matched[:30]
+        for e in ends
+        for i in range(len(e.rotation))
     ]
     return result(
-        summary={"trackedHinges": len(matched)},
+        summary={
+            "case": run.label,
+            "member": ends[0].hinge.member,
+            "component": COMPONENT.get(ends[0].hinge.component, ends[0].hinge.component),
+            "trackedHinges": len(ends),
+            "yielded": ", ".join(f"{e.label} at {e.disp:.1f} mm" for e in ends if e.step >= 0)
+            or "none",
+        },
         tables=[
             table(
-                "Tracked plastic hinges",
-                [("hinge", "Hinge"), ("element", "Element"), ("component", "Component")],
-                rows or [{"hinge": "None", "element": "-", "component": "-"}],
+                f"Hinges of {ends[0].hinge.member}, {run.label}",
+                [
+                    ("hinge", "Hinge"),
+                    ("step", "Step"),
+                    ("dispMm", "Roof Δ", "mm"),
+                    ("rotationMrad", "Chord rotation", "mrad"),
+                    ("strainPermil", "Steel strain", "‰"),
+                    ("yielded", "Yielded"),
+                ],
+                rows,
             )
         ],
-        notes=["Monitors chord rotation history of the chosen hinge location."],
+        notes=["Chord rotation about the axis that turns most; steel strain in tension."],
+        problems=run.warnings,
     )
 
 
@@ -188,28 +296,45 @@ def track_hinges(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=True,
 )
 def collapse_load(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Identify peak base shear and ultimate collapse load on the pushover curve."""
-    runs = _require_pushover(ctx)
-    rows = []
-    for r in runs:
-        sh = np.asarray(r.get("shear") or [0.0], dtype=float)
-        rows.append(
-            {
-                "case": str(r.get("name", "")),
-                "peakLoadKn": float(np.max(sh)) / 1000.0,
-                "endLoadKn": float(sh[-1]) / 1000.0,
-            }
-        )
+    """The peak base shear of every pushover, and whether the push found it."""
+    runs = pushover_runs(ctx)
+    rows = [
+        {
+            "case": run.code,
+            "peakLoadKn": float(run.shear[run.peak]),
+            "dispMm": float(run.disp[run.peak]),
+            "endLoadKn": float(run.shear[-1]),
+            "found": run.peak < run.last,
+        }
+        for run in runs
+    ]
+    least = min(rows, key=lambda r: r["peakLoadKn"])
     return result(
-        summary={"maxCollapseLoadKn": max(r["peakLoadKn"] for r in rows)},
+        summary={
+            "maxCollapseLoadKn": max(r["peakLoadKn"] for r in rows),
+            "weakestCase": least["case"],
+            "weakestLoadKn": least["peakLoadKn"],
+        },
         tables=[
             table(
-                "Mechanism collapse base shear",
-                [("case", "Case"), ("peakLoadKn", "Peak V", "kN"), ("endLoadKn", "Final V", "kN")],
+                "Largest base shear",
+                [
+                    ("case", "Case"),
+                    ("peakLoadKn", "Peak V", "kN"),
+                    ("dispMm", "Roof Δ at the peak", "mm"),
+                    ("endLoadKn", "Final V", "kN"),
+                    ("found", "Peak passed"),
+                ],
                 rows,
             )
         ],
-        notes=["Reports peak plastic mechanism lateral load capacity."],
+        notes=[
+            (
+                "Where the peak was not passed the curve was still rising at its end: the collapse "
+                "load is at least that value."
+            )
+        ],
+        problems=warnings(runs),
     )
 
 
@@ -218,35 +343,69 @@ def collapse_load(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     "Mechanism Type",
     part="fem",
     fields=[
-        number("beamHinges", "Beam plastic hinges", 12, min=0),
-        number("columnHinges", "Column plastic hinges", 4, min=0),
+        number("beamHinges", "Beam plastic hinges (-1 = of the run)", -1, min=-1),
+        number("columnHinges", "Column plastic hinges (-1 = of the run)", -1, min=-1),
+        CASES,
+        STEP,
     ],
     requires_project=True,
 )
 def mechanism_type(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Classify plastic collapse mechanism as beam-sway, mixed, or soft-storey column-sway."""
-    _require_pushover(ctx)
+    """Tell beam sway from a soft storey by the hinges that formed, storey by storey."""
     b, c = int(values["beamHinges"]), int(values["columnHinges"])
-    mech = (
-        "Beam-sway (desirable strong-column weak-beam)"
-        if (b > 0 and c <= 4)
-        else ("Column-sway (soft-storey risk)" if c > b else "Mixed frame-sway mechanism")
-    )
-    rows = [{"beamHinges": b, "columnHinges": c, "classification": mech}]
+    columns = [
+        ("case", "Case"),
+        ("step", "Step"),
+        ("beamHinges", "Beam hinges"),
+        ("columnHinges", "Column and wall hinges"),
+        ("classification", "Mechanism"),
+    ]
+    if (b < 0) != (c < 0):
+        raise FeatureInputError("Enter both hinge counts, or -1 for both to read the run.")
+    if b >= 0:
+        mech = (
+            "No hinge has formed"
+            if not b + c
+            else "Beam hinges only"
+            if not c
+            else "More column than beam hinges: check for a soft storey"
+            if c > b
+            else "Mixed"
+        )
+        row = {"case": "entered", "beamHinges": b, "columnHinges": c, "classification": mech}
+        return result(
+            summary={"beamHinges": b, "columnHinges": c, "mechanism": mech},
+            tables=[table("Mechanism of the counts entered", columns, [row])],
+            notes=["Counts alone cannot prove a storey mechanism; read the run for that."],
+        )
+    runs = pushover_runs(ctx, values["case"])
+    rows = []
+    for run in runs:
+        step = run.step_of(values["step"])
+        beams, cols = _hinge_counts(run, step)
+        rows.append(
+            {
+                "case": run.code,
+                "step": step,
+                "beamHinges": beams,
+                "columnHinges": cols,
+                "classification": _mechanism(run, step),
+            }
+        )
     return result(
-        summary={"beamHinges": b, "columnHinges": c, "mechanism": mech},
-        tables=[
-            table(
-                "Plastic collapse mechanism classification",
-                [
-                    ("beamHinges", "Beam Hinges"),
-                    ("columnHinges", "Column Hinges"),
-                    ("classification", "Mechanism"),
-                ],
-                rows,
+        summary={
+            "beamHinges": rows[0]["beamHinges"],
+            "columnHinges": rows[0]["columnHinges"],
+            "mechanism": "; ".join(f"{r['case']}: {r['classification']}" for r in rows),
+        },
+        tables=[table("Mechanism of the pushovers", columns, rows)],
+        notes=[
+            (
+                "A soft storey: every column and wall of a storey has yielded at each of its ends. "
+                "Storey Mechanism lists the storeys."
             )
         ],
-        notes=["Strong-column / weak-beam frames dissipate energy across distributed beam hinges."],
+        problems=warnings(runs),
     )
 
 
@@ -254,27 +413,52 @@ def mechanism_type(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     "femPushoverMechanism.redundancyFactor",
     "Redundancy Factor",
     part="fem",
-    fields=[number("hingesToCollapse", "Distinct hinges required for mechanism", 10, min=1)],
+    fields=[CASES],
     requires_project=True,
 )
 def redundancy_factor(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate frame plastic redundancy from the number of hinges needed to form a mechanism."""
-    _require_pushover(ctx)
-    n_h = int(values["hingesToCollapse"])
-    rating = (
-        "High redundancy" if n_h >= 8 else ("Moderate redundancy" if n_h >= 4 else "Low redundancy")
-    )
-    rows = [{"hingesToMechanism": n_h, "rating": rating}]
+    """How much more base shear the frame takes after its first hinge, and over how many."""
+    runs = pushover_runs(ctx, values["case"])
+    rows = []
+    for run in runs:
+        formed = run.yielded(run.last)
+        first = min(formed, key=lambda e: e.disp, default=None)
+        at_first = float(np.interp(first.disp, run.disp, run.shear)) if first else None
+        peak = float(run.shear[run.peak])
+        rows.append(
+            {
+                "case": run.code,
+                "firstHinge": first.label if first else "none",
+                "firstShearKn": at_first,
+                "peakShearKn": peak,
+                "hingesToMechanism": len(run.yielded(run.peak)),
+                "redundancy": peak / at_first if at_first else None,
+            }
+        )
+    known = [r for r in rows if r["redundancy"]]
+    least = min(known, key=lambda r: r["redundancy"], default=None)
     return result(
-        summary={"hingesToMechanism": n_h, "rating": rating},
+        summary={
+            "case": least["case"] if least else None,
+            "redundancy": least["redundancy"] if least else None,
+            "hingesToMechanism": least["hingesToMechanism"] if least else 0,
+        },
         tables=[
             table(
-                "Plastic mechanism redundancy",
-                [("hingesToMechanism", "Hinges"), ("rating", "Redundancy Rating")],
+                "Reserve after the first hinge",
+                [
+                    ("case", "Case"),
+                    ("firstHinge", "First hinge"),
+                    ("firstShearKn", "V at the first hinge", "kN"),
+                    ("peakShearKn", "V max", "kN"),
+                    ("hingesToMechanism", "Hinges at V max"),
+                    ("redundancy", "V max / V first hinge"),
+                ],
                 rows,
             )
         ],
-        notes=["Higher static indeterminacy delays global mechanism formation."],
+        notes=["A lower bound where the push ended before the peak."],
+        problems=warnings(runs),
     )
 
 
@@ -282,29 +466,42 @@ def redundancy_factor(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
     "femPushoverMechanism.safetyMargin",
     "Safety Margin",
     part="fem",
-    fields=[number("designDemandKn", "Design seismic base shear", 280.0, unit="kN", min=1.0)],
+    fields=[
+        number(
+            "designDemandKn",
+            "Design seismic base shear (0 = of the model)",
+            0.0,
+            unit="kN",
+            min=0.0,
+            help=DESIGN_SHEAR_HELP,
+        ),
+        CASES,
+    ],
     requires_project=True,
 )
 def safety_margin(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compare pushover collapse base shear against design seismic demand."""
-    runs = _require_pushover(ctx)
-    v_cap = max(float(r.get("maxShearKn") or 0.0) for r in runs)
-    margin = v_cap / values["designDemandKn"]
-    rows = [{"capacityKn": v_cap, "demandKn": values["designDemandKn"], "safetyMargin": margin}]
+    """Compare the largest base shear of every pushover with the design base shear."""
+    rows = [
+        {**r, "ok": r["overstrengthOmega"] >= 1}
+        for r in overstrength_rows(ctx, values, "designDemandKn")
+    ]
+    least = min(rows, key=lambda r: r["overstrengthOmega"])
     return result(
-        summary={"collapseCapacityKn": v_cap, "safetyMargin": margin},
+        summary={
+            "case": least["case"],
+            "collapseCapacityKn": least["peakPushoverKn"],
+            "designDemandKn": least["designShearKn"],
+            "safetyMargin": least["overstrengthOmega"],
+        },
         tables=[
             table(
-                "Collapse safety margin",
-                [
-                    ("capacityKn", "V_collapse", "kN"),
-                    ("demandKn", "V_demand", "kN"),
-                    ("safetyMargin", "Ratio"),
-                ],
+                "Reserve above the design shear",
+                [*OVERSTRENGTH_COLUMNS, ("ok", "V max ≥ V design")],
                 rows,
             )
         ],
-        notes=["Ratio > 1.0 confirms lateral reserve strength above code demand."],
+        notes=["The summary shows the direction with the least reserve."],
+        problems=warnings(pushover_runs(ctx, values["case"])),
     )
 
 
@@ -312,36 +509,45 @@ def safety_margin(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     "femPushoverMechanism.forceRedistribution",
     "Force Redistribution",
     part="fem",
-    fields=[],
+    fields=[CASE],
     requires_project=True,
 )
 def force_redistribution(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compute incremental tangent stiffness drop across pushover steps showing force redistribution."""
-    runs = _require_pushover(ctx)
-    first = runs[0]
-    disp = np.asarray(first.get("displacement") or [0.0, 0.01], dtype=float)
-    shear = np.asarray(first.get("shear") or [0.0, 1000.0], dtype=float)
-    rows = []
-    k0 = ((shear[1] - shear[0]) / max(disp[1] - disp[0], 1e-6)) if len(disp) > 1 else 1.0
-    for i in range(1, min(len(disp), 25)):
-        kt = (shear[i] - shear[i - 1]) / max(disp[i] - disp[i - 1], 1e-6)
-        rows.append(
-            {"step": i, "tangentStiffnessKnM": kt / 1000.0, "stiffnessRatio": kt / max(k0, 1e-6)}
-        )
+    """The tangent stiffness of the curve at every step beside the hinges that formed."""
+    run = pushover_run(ctx, values)
+    slopes = _tangents(run)
+    rows = [
+        {
+            "step": i,
+            "dispMm": float(run.disp[i]),
+            "tangentStiffnessKnM": k,
+            "stiffnessRatio": k / slopes[0],
+            "hinges": len(run.yielded(i)),
+        }
+        for i, k in enumerate(slopes, 1)
+    ]
     return result(
-        summary={"initialStiffnessKnPerM": k0 / 1000.0, "steps": len(rows)},
+        summary={
+            "case": run.label,
+            "initialStiffnessKnPerM": slopes[0],
+            "finalStiffnessRatio": rows[-1]["stiffnessRatio"],
+            "steps": len(rows),
+        },
         tables=[
             table(
-                "Tangent stiffness drop (redistribution indicator)",
+                f"Tangent stiffness, {run.label}",
                 [
                     ("step", "Step"),
+                    ("dispMm", "Roof Δ", "mm"),
                     ("tangentStiffnessKnM", "Kt", "kN/m"),
                     ("stiffnessRatio", "Kt / K0"),
+                    ("hinges", "Hinges formed"),
                 ],
                 rows,
             )
         ],
-        notes=["Drops in Kt/K0 mark progressive hinge yielding and internal force redistribution."],
+        notes=["A drop before the first hinge is the cracking of the concrete."],
+        problems=run.warnings,
     )
 
 
@@ -349,45 +555,57 @@ def force_redistribution(ctx: FeatureContext, values: dict[str, Any]) -> dict[st
     "femPushoverMechanism.weakLink",
     "Weak Link",
     part="fem",
-    fields=[],
+    fields=[CASES],
     requires_project=True,
 )
 def weak_link(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Identify the step and storey experiencing earliest stiffness loss / largest drift."""
-    runs = _require_pushover(ctx)
-    first = runs[0]
-    disp = np.asarray(first.get("displacement") or [0.0, 0.01], dtype=float)
-    shear = np.asarray(first.get("shear") or [0.0, 1000.0], dtype=float)
-    k0 = (shear[1] - shear[0]) / max(disp[1] - disp[0], 1e-6) if len(disp) > 1 else 1.0
-    first_yield_step = next(
-        (
-            i
-            for i in range(1, len(disp))
-            if ((shear[i] - shear[i - 1]) / max(disp[i] - disp[i - 1], 1e-6)) < 0.7 * k0
-        ),
-        len(disp) - 1,
-    )
-    rows = [
-        {
-            "firstYieldStep": first_yield_step,
-            "dispAtYieldMm": float(disp[first_yield_step]) * 1000.0,
-            "shearAtYieldKn": float(shear[first_yield_step]) / 1000.0,
-        }
-    ]
+    """The member that yields first and the storey that drifts most in every pushover."""
+    runs = pushover_runs(ctx, values["case"])
+    rows = []
+    for run in runs:
+        first = min(run.yielded(run.last), key=lambda e: e.disp, default=None)
+        worst = worst_storey(storey_drifts(run, run.judged))
+        rows.append(
+            {
+                "case": run.code,
+                "member": first.hinge.member if first else "none yields",
+                "end": first.hinge.end if first else None,
+                "firstYieldStep": first.step if first else None,
+                "dispAtYieldMm": float(first.disp) if first else None,
+                "shearAtYieldKn": float(np.interp(first.disp, run.disp, run.shear))
+                if first
+                else None,
+                "storey": worst["storey"],
+                "driftPct": worst["driftPct"],
+                "driftStep": run.judged,
+            }
+        )
     return result(
-        summary={"firstYieldStep": first_yield_step, "yieldShearKn": rows[0]["shearAtYieldKn"]},
+        summary={
+            "case": rows[0]["case"],
+            "weakestMember": rows[0]["member"],
+            "firstYieldStep": rows[0]["firstYieldStep"],
+            "yieldShearKn": rows[0]["shearAtYieldKn"],
+            "weakestStorey": rows[0]["storey"],
+        },
         tables=[
             table(
-                "Onset of first significant stiffness drop",
+                "First yield and largest storey drift",
                 [
+                    ("case", "Case"),
+                    ("member", "First to yield"),
+                    ("end", "End"),
                     ("firstYieldStep", "Step"),
-                    ("dispAtYieldMm", "Δ", "mm"),
-                    ("shearAtYieldKn", "V", "kN"),
+                    ("dispAtYieldMm", "Roof Δ", "mm"),
+                    ("shearAtYieldKn", "Base shear V", "kN"),
+                    ("storey", "Storey that drifts most"),
+                    ("driftPct", "Its drift", "%"),
+                    ("driftStep", "at step"),
                 ],
                 rows,
             )
         ],
-        notes=["Identifies first structural softening point on the global pushover curve."],
+        problems=warnings(runs),
     )
 
 
@@ -440,26 +658,39 @@ def strengthen_member(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
     requires_project=True,
 )
 def compare_mechanisms(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compare governing peak load and displacement across multiple pushover load patterns."""
-    runs = _require_pushover(ctx)
-    rows = [
-        {
-            "case": str(r.get("name", "")),
-            "maxShearKn": float(r.get("maxShearKn") or 0.0),
-            "maxDispMm": float(r.get("maxDispMm") or 0.0),
-        }
-        for r in runs
-    ]
+    """The strength, displacement, hinges and mechanism of every pushover side by side."""
+    runs = pushover_runs(ctx)
+    rows = []
+    for run in runs:
+        beams, columns = _hinge_counts(run, run.last)
+        rows.append(
+            {
+                "case": run.code,
+                "maxShearKn": float(run.shear[run.peak]),
+                "maxDispMm": float(run.disp[-1]),
+                "beamHinges": beams,
+                "columnHinges": columns,
+                "mechanism": _mechanism(run, run.last),
+            }
+        )
+    least = min(rows, key=lambda r: r["maxShearKn"])
     return result(
-        summary={"mechanismsCompared": len(rows)},
+        summary={"mechanismsCompared": len(rows), "weakestCase": least["case"]},
         tables=[
             table(
-                "Pushover mechanism comparison across patterns",
-                [("case", "Case"), ("maxShearKn", "V_max", "kN"), ("maxDispMm", "Δ_max", "mm")],
+                "Pushovers at their last step",
+                [
+                    ("case", "Case"),
+                    ("maxShearKn", "V max", "kN"),
+                    ("maxDispMm", "Last roof Δ", "mm"),
+                    ("beamHinges", "Beam hinges"),
+                    ("columnHinges", "Column and wall hinges"),
+                    ("mechanism", "Mechanism"),
+                ],
                 rows,
             )
         ],
-        notes=["Lower-bound capacity across uniform and modal patterns governs assessment."],
+        problems=warnings(runs),
     )
 
 
@@ -475,12 +706,12 @@ def compare_mechanisms(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
     requires_project=False,
 )
 def hinge_capacity(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Calculate nominal plastic hinge moment capacity Mn and ultimate chord rotation."""
+    """Calculate the nominal moment capacity Mn of a rectangular plastic hinge."""
     fc, fy = concrete_rebar_defaults(ctx)
     d = values["hMm"] - 50.0
     a = values["asMm2"] * fy / (0.85 * fc * values["bMm"])
     mn_knm = values["asMm2"] * fy * (d - 0.5 * a) / 1e6
-    rows = [{"bMm": values["bMm"], "dMm": d, "mnKnm": mn_knm, "thetaURad": 0.035}]
+    rows = [{"bMm": values["bMm"], "dMm": d, "fcMpa": fc, "fyMpa": fy, "mnKnm": mn_knm}]
     return result(
         summary={"nominalMomentKnm": mn_knm, "compressionBlockMm": a},
         tables=[
@@ -489,13 +720,14 @@ def hinge_capacity(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
                 [
                     ("bMm", "b", "mm"),
                     ("dMm", "d", "mm"),
+                    ("fcMpa", "f'c", "MPa"),
+                    ("fyMpa", "fy", "MPa"),
                     ("mnKnm", "Mn", "kN·m"),
-                    ("thetaURad", "θu", "rad"),
                 ],
                 rows,
             )
         ],
-        notes=["Rectangular stress block nominal moment capacity at plastic hinge."],
+        notes=["Rectangular stress block; d = h - 50 mm."],
     )
 
 
@@ -624,65 +856,77 @@ def fiber_discretization(ctx: FeatureContext, values: dict[str, Any]) -> dict[st
     requires_project=True,
 )
 def hysteretic_energy(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Integrate external work / cumulative hysteretic energy ∫ V dΔ under the pushover curve."""
-    runs = _require_pushover(ctx)
-    rows = []
-    for r in runs:
-        disp = np.asarray(r.get("displacement") or [0.0], dtype=float)
-        shear = np.asarray(r.get("shear") or [0.0], dtype=float)
-        work_kj = float(np.trapezoid(shear, disp)) / 1000.0
-        rows.append({"case": str(r.get("name", "")), "workKj": work_kj})
+    """The work of the lateral loads over every pushover and the part lost in the members."""
+    runs = pushover_runs(ctx)
+    rows = [{"case": run.code, **_energy(run)} for run in runs]
     return result(
-        summary={"maxEnergyDissipatedKj": max(r["workKj"] for r in rows)},
+        summary={"maxEnergyDissipatedKj": max(r["plasticKj"] for r in rows)},
         tables=[
             table(
-                "Cumulative pushover work / energy",
-                [("case", "Case"), ("workKj", "Work ∫V dΔ", "kJ")],
+                "Work of the pushovers",
+                [
+                    ("case", "Case"),
+                    ("workKj", "Work of the loads", "kJ"),
+                    ("elasticKj", "Recovered on unloading", "kJ"),
+                    ("plasticKj", "Dissipated", "kJ"),
+                ],
                 rows,
             )
         ],
-        notes=["Trapezoidal integration of base shear over roof displacement."],
+        notes=[_WORK_NOTE, _ELASTIC_NOTE],
+        problems=warnings(runs),
     )
+
+
+_WORK_NOTE = "Each floor's force works through that floor's own movement, not the roof's."
+_ELASTIC_NOTE = (
+    "Unloading is taken at the stiffness of the first step, so the elastic part is a low estimate."
+)
+
+
+def _energy(run: PushoverRun) -> dict[str, float]:
+    """The work up to the last step [kJ], its elastic part and the rest."""
+    moved, work = run.work
+    elastic = min(0.5 * float(run.shear[-1]) ** 2 * float(moved[1] / run.shear[1]) / 1e3, work[-1])
+    return {
+        "workKj": float(work[-1]),
+        "elasticKj": float(elastic),
+        "plasticKj": float(work[-1] - elastic),
+    }
 
 
 @feature(
     "femPushoverMechanism.energyBalance",
     "Energy Balance",
     part="fem",
-    fields=[],
+    fields=[CASE],
     requires_project=True,
 )
 def energy_balance(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Partition total pushover external work into elastic recoverable and plastic dissipated energy."""
-    runs = _require_pushover(ctx)
-    first = runs[0]
-    disp = np.asarray(first.get("displacement") or [0.0], dtype=float)
-    shear = np.asarray(first.get("shear") or [0.0], dtype=float)
-    w_ext_kj = float(np.trapezoid(shear, disp)) / 1000.0
-    k0 = (shear[1] - shear[0]) / max(disp[1] - disp[0], 1e-6) if len(disp) > 1 else 1e6
-    e_el_kj = 0.5 * (float(shear[-1]) ** 2 / max(k0, 1.0)) / 1000.0
-    e_pl_kj = max(0.0, w_ext_kj - e_el_kj)
+    """Split the work of a pushover into the elastic part and the part dissipated by yielding."""
+    run = pushover_run(ctx, values)
+    e = _energy(run)
     rows = [
-        {"term": "External input work W_ext", "energyKj": w_ext_kj},
-        {"term": "Recoverable elastic strain energy E_e", "energyKj": e_el_kj},
-        {"term": "Plastic hysteretic dissipation E_p", "energyKj": e_pl_kj},
+        {"term": "Work of the lateral loads", "energyKj": e["workKj"]},
+        {"term": "Elastic, recovered on unloading", "energyKj": e["elasticKj"]},
+        {"term": "Dissipated in the members", "energyKj": e["plasticKj"]},
     ]
     return result(
         summary={
-            "externalWorkKj": w_ext_kj,
-            "plasticEnergyKj": e_pl_kj,
-            "plasticSharePct": (e_pl_kj / max(w_ext_kj, 1e-6)) * 100.0,
+            "case": run.label,
+            "externalWorkKj": e["workKj"],
+            "plasticEnergyKj": e["plasticKj"],
+            "plasticSharePct": 100 * e["plasticKj"] / e["workKj"] if e["workKj"] else 0.0,
         },
         tables=[
             table(
-                "Pushover energy balance",
-                [("term", "Energy Term"), ("energyKj", "Energy", "kJ")],
+                f"Energy balance at the last step, {run.label}",
+                [("term", "Energy term"), ("energyKj", "Energy", "kJ")],
                 rows,
             )
         ],
-        notes=[
-            "Elastic energy estimated using unloading slope equal to initial tangent stiffness K0."
-        ],
+        notes=[_WORK_NOTE, _ELASTIC_NOTE],
+        problems=run.warnings,
     )
 
 
@@ -690,35 +934,33 @@ def energy_balance(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     "femPushoverMechanism.workDiagram",
     "Work Diagram",
     part="fem",
-    fields=[],
+    fields=[CASE],
     requires_project=True,
 )
 def work_diagram(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compute cumulative external work curve W(Δ) across pushover displacement steps."""
-    runs = _require_pushover(ctx)
-    first = runs[0]
-    disp = np.asarray(first.get("displacement") or [0.0], dtype=float)
-    shear = np.asarray(first.get("shear") or [0.0], dtype=float)
-    cum = 0.0
-    rows = [{"step": 0, "dispMm": float(disp[0]) * 1000.0, "cumWorkKj": 0.0}]
-    for i in range(1, min(len(disp), 40)):
-        cum += (
-            0.5
-            * (float(shear[i]) + float(shear[i - 1]))
-            * (float(disp[i]) - float(disp[i - 1]))
-            / 1000.0
-        )
-        rows.append({"step": i, "dispMm": float(disp[i]) * 1000.0, "cumWorkKj": cum})
+    """The work of the lateral loads up to every step of a pushover."""
+    run = pushover_run(ctx, values)
+    _, work = run.work
+    rows = [
+        {"step": i, "dispMm": float(d), "shearKn": float(v), "cumWorkKj": float(w)}
+        for i, (d, v, w) in enumerate(zip(run.disp, run.shear, work, strict=True))
+    ]
     return result(
-        summary={"totalWorkKj": cum, "points": len(rows)},
+        summary={"case": run.label, "totalWorkKj": float(work[-1]), "points": len(rows)},
         tables=[
             table(
-                "External work vs roof displacement",
-                [("step", "Step"), ("dispMm", "Δ", "mm"), ("cumWorkKj", "Cumulative Work", "kJ")],
+                f"Work against roof displacement, {run.label}",
+                [
+                    ("step", "Step"),
+                    ("dispMm", "Roof Δ", "mm"),
+                    ("shearKn", "Base shear V", "kN"),
+                    ("cumWorkKj", "Work so far", "kJ"),
+                ],
                 rows,
             )
         ],
-        notes=["Monotonic cumulative integral of pushover force-displacement path."],
+        notes=[_WORK_NOTE],
+        problems=run.warnings,
     )
 
 

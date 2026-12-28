@@ -532,16 +532,16 @@ def test_fem_dynamics_ritz_settings() -> None:
 
 def test_fem_dynamics_spectrum_curves() -> None:
     # Default pack (BNBC 2020) standalone settings: site SD (S=1.35, TB=0.2, TC=0.8, TD=2.0),
-    # z_val = a_h = 0.18, I = 1.0, R = 8.0. At damping = 0.08: eta = sqrt(10 / (5 + 8)) = 0.877058.
-    # Plateau (0.2..0.8 s): elasticSaG = 2.5 * 1.35 * 0.877058 * 0.18 = 0.53281 g
-    # designCs = (2/3) * (1.0 / 8.0) * 0.53281 = 0.04440 g
+    # Z = 0.20, I = 1.0, R = 8.0. At damping = 0.08: eta = sqrt(10 / (5 + 8)) = 0.877058.
+    # Plateau (0.2..0.8 s): elasticSaG = (2/3) * 2.5 * 1.35 * 0.877058 * 0.20 = 0.39468 g
+    # designCs = (1.0 / 8.0) * 0.39468 = 0.04933 g
     res = features.run("femDynamics.spectrumCurves", None, {"damping": 0.08})
     assert res["problems"] == []
     assert res["summary"]["siteClass"] == "SD"
-    assert res["summary"]["peakElasticG"] == pytest.approx(0.53281, rel=0.01)
+    assert res["summary"]["peakElasticG"] == pytest.approx(0.39468, rel=0.01)
     row_04 = _row_by(res, "periodS", 0.4)
-    assert row_04["elasticSaG"] == pytest.approx(0.53281, rel=0.01)
-    assert row_04["designCs"] == pytest.approx(0.04440, rel=0.01)
+    assert row_04["elasticSaG"] == pytest.approx(0.39468, rel=0.01)
+    assert row_04["designCs"] == pytest.approx(0.04933, rel=0.01)
 
 
 def test_fem_dynamics_time_step() -> None:

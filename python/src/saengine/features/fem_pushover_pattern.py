@@ -16,16 +16,21 @@ from saengine.features import (
     table,
     text,
 )
+from saengine.features.fem_capacity import CASE, G, pushover_model, site_spectrum
 from saengine.features.fem_common import (
+    elastic_spectrum,
     export_fem_file,
     load_bim,
     load_settings,
     optional_osmodel,
     parse_numbers,
-    site_params,
+    seismic_site,
 )
-from saengine.fem import loads
+from saengine.fem import story_response
 from saengine.report.clauses import in_force
+
+_ASSUMED = "No building model is open: storeys of 3.2 m are assumed."
+_PATTERNS = {"M": "First mode", "E": "Static earthquake", "U": "Uniform"}
 
 
 def _level_heights(ctx: FeatureContext, n_fallback: int = 4) -> list[tuple[str, float]]:
@@ -41,6 +46,96 @@ def _level_heights(ctx: FeatureContext, n_fallback: int = 4) -> list[tuple[str, 
     return [(f"Level {i + 1}", 3.2 * (i + 1)) for i in range(n_fallback)]
 
 
+def _height_notes(ctx: FeatureContext) -> list[str]:
+    bim = load_bim(ctx)
+    return [] if bim and getattr(bim, "stories", None) else [_ASSUMED]
+
+
+def _per_floor(model: dict[str, Any], path: Any, values: dict[int, float]) -> list[dict[str, Any]]:
+    """The sums of ``values`` (by node) at the floors of the model, bottom up; a node between
+    two floors goes to the nearer one, and what is at the base is left out: it does not move."""
+    levels = story_response.storey_levels(model, path)
+    if len(levels) < 2:
+        raise FeatureInputError("The analysis model has no floors above its base.")
+    height = {int(n["id"]): float(n["coords"][2]) for n in model["nodes"]}
+    sums = [0.0] * len(levels)
+    for node, value in values.items():
+        sums[int(np.argmin([abs(lv["z"] - height[node]) for lv in levels]))] += value
+    return [
+        {"level": lv["name"], "elevM": lv["z"], "value": s}
+        for lv, s in zip(levels[1:], sums[1:], strict=True)
+    ]
+
+
+def _floor_weights(ctx: FeatureContext) -> list[dict[str, Any]] | None:
+    """The seismic weight of every floor [kN] of the analysis model; None without masses."""
+    path, model = optional_osmodel(ctx)
+    if path is None or model is None:
+        return None
+    masses = {int(n["id"]): float((n.get("mass") or [0.0])[0]) for n in model["nodes"]}
+    rows = _per_floor(model, path, {k: m * G / 1e3 for k, m in masses.items() if m})
+    return rows if sum(r["value"] for r in rows) > 0 else None
+
+
+def _model_pattern(ctx: FeatureContext, wanted: str = "") -> dict[str, Any]:
+    """The lateral load pattern of a pushover of the model: its case, kind, and per floor the
+    force [kN] and the weight [kN] along the push."""
+    path, model = pushover_model(ctx)
+    pushes = [a for a in model["analyses"] if a["type"] == "Pushover"]
+    name = wanted.strip().lower()
+    if name:
+        known = ", ".join(a["name"].split(":")[0] for a in pushes)
+        pushes = [
+            a
+            for a in pushes
+            if name
+            in (
+                a["name"].lower(),
+                a["name"].split(":")[0].strip().lower(),
+                "xyz"[int(a["control_dof"]) - 1],
+            )
+        ]
+        if not pushes:
+            raise FeatureInputError(
+                f"No pushover is called '{wanted.strip()}'. There are: {known or 'none'}."
+            )
+    if not pushes:
+        raise FeatureInputError("The model has no pushover.")
+    analysis = pushes[0]
+    axis = int(analysis["control_dof"]) - 1
+    patterns = {p["id"]: p for p in model["load_patterns"]}
+    used = [patterns[i] for i in analysis["pattern_ids"]]
+    forces: dict[int, float] = {}
+    for pattern in used:
+        for load in pattern["nodal_loads"]:
+            node = int(load["node_id"])
+            forces[node] = forces.get(node, 0.0) + float(load["forces"][axis]) / 1e3
+    masses = {int(n["id"]): float((n.get("mass") or [0.0] * 6)[axis]) for n in model["nodes"]}
+    weights = _per_floor(model, path, {k: m * G / 1e3 for k, m in masses.items() if m})
+    rows = [
+        {"level": f["level"], "elevM": f["elevM"], "forceKn": f["value"], "weightKn": w["value"]}
+        for f, w in zip(_per_floor(model, path, forces), weights, strict=True)
+    ]
+    total = sum(r["forceKn"] for r in rows)
+    if not total:
+        raise FeatureInputError(f"The load pattern of {analysis['name']} has no forces.")
+    for r in rows:
+        r["share"] = r["forceKn"] / total
+    return {
+        "case": analysis["name"],
+        "kind": _PATTERNS.get(used[0]["name"][:1], used[0]["name"]) if len(used) == 1 else "",
+        "rows": rows,
+    }
+
+
+def _has_pushover(ctx: FeatureContext) -> bool:
+    try:
+        pushover_model(ctx)
+    except FeatureInputError:
+        return False
+    return True
+
+
 @feature(
     "femPushoverPattern.uniformPattern",
     "Uniform Pattern",
@@ -52,28 +147,41 @@ def _level_heights(ctx: FeatureContext, n_fallback: int = 4) -> list[tuple[str, 
     requires_project=False,
 )
 def uniform_pattern(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Distribute lateral pushover forces uniformly proportional to floor mass."""
-    levels = _level_heights(ctx, int(values["storeys"]))
-    f_each = values["baseShearKn"] / len(levels)
-    rows = [
-        {"level": nm, "elevM": z, "weightShare": 1.0 / len(levels), "forceKn": f_each}
-        for nm, z in levels
-    ]
+    """Distribute lateral pushover forces in proportion to the mass of each floor."""
+    floors = _floor_weights(ctx)
+    if floors:
+        total = sum(r["value"] for r in floors)
+        rows = [
+            {"level": r["level"], "elevM": r["elevM"], "weightShare": r["value"] / total}
+            for r in floors
+        ]
+        notes = ["The same acceleration at every floor, with the floor masses of the model."]
+    else:
+        levels = _level_heights(ctx, int(values["storeys"]))
+        rows = [{"level": nm, "elevM": z, "weightShare": 1.0 / len(levels)} for nm, z in levels]
+        notes = [*_height_notes(ctx), "Without an analysis model every floor has the same mass."]
+    for r in rows:
+        r["forceKn"] = values["baseShearKn"] * r["weightShare"]
+    most, least = (pick(rows, key=lambda r: r["forceKn"]) for pick in (max, min))
+    if most["forceKn"] - least["forceKn"] <= 1e-6 * most["forceKn"]:
+        forces = {"forcePerFloorKn": most["forceKn"]}
+    else:  # floors of other masses take other forces: no single value per floor
+        forces = {"largestForceKn": most["forceKn"], "at": most["level"]}
     return result(
-        summary={"levels": len(rows), "forcePerFloorKn": f_each},
+        summary={"levels": len(rows), **forces},
         tables=[
             table(
                 "Uniform lateral load pattern",
                 [
                     ("level", "Level"),
                     ("elevM", "Elev", "m"),
-                    ("weightShare", "Share"),
+                    ("weightShare", "Weight share"),
                     ("forceKn", "Fx", "kN"),
                 ],
                 rows,
             )
         ],
-        notes=["Uniform acceleration pattern proportional to floor seismic weights mi."],
+        notes=notes,
     )
 
 
@@ -109,7 +217,7 @@ def triangular_pattern(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
                 rows,
             )
         ],
-        notes=["Linear height distribution k = 1.0."],
+        notes=[*_height_notes(ctx), "Force in proportion to height; floors of equal mass."],
     )
 
 
@@ -120,19 +228,42 @@ def triangular_pattern(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
     fields=[
         number("baseShearKn", "Reference base shear", 500.0, unit="kN", min=1.0),
         number("storeys", "Storeys", 4, min=1, max=60),
+        CASE,
     ],
     requires_project=False,
 )
 def first_mode_pattern(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Distribute lateral pushover load in proportion to first-mode shape m·φ1."""
-    levels = _level_heights(ctx, int(values["storeys"]))
-    h_top = max(z for _, z in levels) or 1.0
-    phis = [math.sin(0.5 * math.pi * z / h_top) for _, z in levels]
-    denom = sum(phis) or 1.0
-    rows = [
-        {"level": nm, "elevM": z, "phi1": p, "forceKn": values["baseShearKn"] * p / denom}
-        for (nm, z), p in zip(levels, phis, strict=True)
-    ]
+    shear = values["baseShearKn"]
+    pushed = _model_pattern(ctx, values["case"]) if _has_pushover(ctx) else None
+    if pushed is not None and pushed["kind"] == "First mode":
+        shape = [r["forceKn"] / r["weightKn"] if r["weightKn"] else 0.0 for r in pushed["rows"]]
+        rows = [
+            {
+                "level": r["level"],
+                "elevM": r["elevM"],
+                "phi1": s / shape[-1] if shape[-1] else None,
+                "forceKn": shear * r["share"],
+            }
+            for r, s in zip(pushed["rows"], shape, strict=True)
+        ]
+        notes = [f"The first mode the model is pushed with in {pushed['case']}."]
+    else:
+        levels = _level_heights(ctx, int(values["storeys"]))
+        h_top = max(z for _, z in levels) or 1.0
+        phis = [math.sin(0.5 * math.pi * z / h_top) for _, z in levels]
+        denom = sum(phis) or 1.0
+        rows = [
+            {"level": nm, "elevM": z, "phi1": p, "forceKn": shear * p / denom}
+            for (nm, z), p in zip(levels, phis, strict=True)
+        ]
+        notes = [
+            *_height_notes(ctx),
+            (
+                "An assumed quarter-sine shape, φ1(z) = sin(πz/2H), with floors of equal mass: the "
+                "project has no pushover with a first-mode pattern to read."
+            ),
+        ]
     return result(
         summary={"levels": len(rows), "roofForceKn": rows[-1]["forceKn"]},
         tables=[
@@ -147,7 +278,7 @@ def first_mode_pattern(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
                 rows,
             )
         ],
-        notes=["Uses quarter-sine fundamental shear-flexure mode shape φ1(z) = sin(πz/2H)."],
+        notes=notes,
     )
 
 
@@ -411,35 +542,52 @@ def max_steps(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=True,
 )
 def monitor_node(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Identify top roof control nodes in 08 FEM/model.osmodel for displacement control."""
-    _, model = optional_osmodel(ctx)
-    if model is None:
-        raise FeatureInputError("Derive 08 FEM/model.osmodel first to identify control nodes.")
-    nodes = model.get("nodes", [])
-    z_max = max(
-        (float(n["coords"][2]) for n in nodes if len(n.get("coords", [])) >= 3), default=0.0
-    )
-    roof = [
-        n
-        for n in nodes
-        if len(n.get("coords", [])) >= 3 and abs(float(n["coords"][2]) - z_max) < 0.05
-    ]
+    """The node every pushover is controlled at, and the other nodes of the roof."""
+    pushes: list[dict[str, Any]] = []
+    if _has_pushover(ctx):
+        _, model = pushover_model(ctx)
+        pushes = [a for a in model["analyses"] if a["type"] == "Pushover"]
+        notes = ["The control node is the one whose displacement the capacity curve shows."]
+    else:
+        _, found = optional_osmodel(ctx)
+        if found is None:
+            raise FeatureInputError("Derive the analysis model first (08 FEM/model.osmodel).")
+        model = found
+        notes = ["The project has no pushover model yet: these are the nodes of the roof."]
+    nodes = {int(n["id"]): n["coords"] for n in model["nodes"]}
+    z_max = max(float(c[2]) for c in nodes.values())
+    controlled = {
+        int(a["control_node"]): ", ".join(
+            b["name"].split(":")[0] for b in pushes if b["control_node"] == a["control_node"]
+        )
+        for a in pushes
+    }
     rows = [
-        {"nodeId": n["id"], "xM": n["coords"][0], "yM": n["coords"][1], "zM": n["coords"][2]}
-        for n in roof[:20]
+        {"nodeId": i, "xM": c[0], "yM": c[1], "zM": c[2], "controls": controlled.get(i, "")}
+        for i, c in nodes.items()
+        if i in controlled or abs(float(c[2]) - z_max) < 0.05
     ]
+    rows.sort(key=lambda r: (not r["controls"], r["nodeId"]))
     return result(
-        summary={"roofElevationM": z_max, "candidateControlNodes": len(roof)},
+        summary={
+            "roofElevationM": z_max,
+            "controlNode": ", ".join(str(i) for i in controlled) or None,
+            "roofNodes": len(rows),
+        },
         tables=[
             table(
-                "Roof control node candidates",
-                [("nodeId", "Node ID"), ("xM", "X", "m"), ("yM", "Y", "m"), ("zM", "Z", "m")],
-                rows or [{"nodeId": 0, "xM": 0.0, "yM": 0.0, "zM": 0.0}],
+                "Control node and roof nodes",
+                [
+                    ("nodeId", "Node"),
+                    ("controls", "Controls"),
+                    ("xM", "X", "m"),
+                    ("yM", "Y", "m"),
+                    ("zM", "Z", "m"),
+                ],
+                rows,
             )
         ],
-        notes=[
-            "Displacement-controlled pushover tracks horizontal translation of the roof center of mass."
-        ],
+        notes=notes,
     )
 
 
@@ -566,13 +714,20 @@ def instantaneous_vector(ctx: FeatureContext, values: dict[str, Any]) -> dict[st
     requires_project=False,
 )
 def update_spectrum(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Recompute elongated effective period Te and corresponding design spectral demand."""
+    """The longer period of a softened structure and the spectral acceleration there."""
     te = values["initialPeriodS"] / math.sqrt(values["stiffnessRatio"])
-    settings = load_settings(ctx)
-    sc, z_val, _, _, _, _ = site_params(settings)
     with in_force(ctx.root):
-        sa0 = loads.normalized_spectrum(values["initialPeriodS"], sc) * max(z_val, 0.1)
-        sae = loads.normalized_spectrum(te, sc) * max(z_val, 0.1)
+        if ctx.root is not None:
+            sa, _, _ = site_spectrum(ctx)
+            source = "The site's spectrum the target displacement is read from, not reduced."
+        else:
+            sc, zone, _, _ = seismic_site(load_settings(ctx))
+
+            def sa(t: float) -> float:
+                return elastic_spectrum(t, sc, zone)
+
+            source = f"No project is open: zone coefficient {zone:g} and site class {sc}."
+        sa0, sae = sa(values["initialPeriodS"]), sa(te)
     rows = [
         {"state": "Initial elastic", "periodS": values["initialPeriodS"], "saG": sa0},
         {"state": "Degraded secant", "periodS": te, "saG": sae},
@@ -590,7 +745,7 @@ def update_spectrum(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
                 rows,
             )
         ],
-        notes=["Te = T0 / √(Ke/K0) captures period lengthening due to cracking and yielding."],
+        notes=["Te = T0 / √(Ke/K0).", source],
     )
 
 
@@ -753,37 +908,48 @@ def sign_preserving(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     "femPushoverPattern.vectorOverlay",
     "Vector Overlay",
     part="fem",
-    fields=[number("baseShearKn", "Base shear", 500.0, unit="kN", min=1.0)],
+    fields=[
+        number("baseShearKn", "Base shear", 500.0, unit="kN", min=1.0),
+        CASE,
+    ],
     requires_project=False,
 )
 def vector_overlay(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Generate lateral force arrow coordinates per floor for 3D model overlay."""
-    levels = _level_heights(ctx, 4)
-    denom = sum(z for _, z in levels) or 1.0
+    """The lateral force and arrow length of every floor for drawing the pattern."""
+    if _has_pushover(ctx):
+        pushed = _model_pattern(ctx, values["case"])
+        shares = [(r["level"], r["elevM"], r["share"]) for r in pushed["rows"]]
+        notes = [f"The pattern of {pushed['case']} ({pushed['kind']}), scaled to the base shear."]
+    else:
+        levels = _level_heights(ctx, 4)
+        denom = sum(z for _, z in levels) or 1.0
+        shares = [(nm, z, z / denom) for nm, z in levels]
+        notes = [*_height_notes(ctx), "No pushover model: a triangular pattern is drawn."]
+    largest = max(abs(s) for _, _, s in shares)
     rows = [
         {
             "level": nm,
             "elevM": z,
-            "fxKn": values["baseShearKn"] * z / denom,
-            "arrowLengthM": 2.0 * z / max(z_ for _, z_ in levels),
+            "fxKn": values["baseShearKn"] * s,
+            "arrowLengthM": 2.0 * s / largest,
         }
-        for nm, z in levels
+        for nm, z, s in shares
     ]
     return result(
         summary={"vectors": len(rows)},
         tables=[
             table(
-                "3D pushover force vector overlay",
+                "Pushover force vectors",
                 [
                     ("level", "Level"),
                     ("elevM", "z", "m"),
-                    ("fxKn", "Fx", "kN"),
-                    ("arrowLengthM", "Arrow Scale", "m"),
+                    ("fxKn", "Force", "kN"),
+                    ("arrowLengthM", "Arrow length", "m"),
                 ],
                 rows,
             )
         ],
-        notes=["Normalized arrow lengths scaled relative to roof force magnitude."],
+        notes=[*notes, "The largest force has an arrow of 2 m."],
     )
 
 
@@ -826,29 +992,50 @@ def normalize_pattern(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
     "Export Vector",
     part="fem",
     fields=[
-        text("forcesKn", "Storey forces [kN]", "80, 160, 240, 320"),
+        text(
+            "forcesKn",
+            "Storey forces [kN]",
+            "",
+            help="Bottom to top, such as 80, 160, 240. Empty: the pattern of the pushover.",
+        ),
         text("filename", "Output filename", "pushover-pattern.txt"),
+        CASE,
     ],
     requires_project=True,
 )
 def export_vector(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Export lateral load pattern vector to a tabular text file in 08 FEM/exports/."""
-    fs = parse_numbers(values["forcesKn"], "Forces")
-    tot = sum(fs) or 1.0
+    """Export the lateral load pattern to a tabular text file in 08 FEM/exports/."""
+    if values["forcesKn"].strip():
+        fs = parse_numbers(values["forcesKn"], "Forces")
+        total = sum(fs)
+        if not total:
+            raise FeatureInputError("The storey forces add up to zero.")
+        rows = [
+            {"level": f"Level {i + 1}", "forceKn": f, "share": f / total} for i, f in enumerate(fs)
+        ]
+        source = "The forces entered."
+    else:
+        pushed = _model_pattern(ctx, values["case"])
+        rows = pushed["rows"]
+        source = f"The pattern of {pushed['case']} ({pushed['kind']}) as in the model."
     lines = ["level\tforce_kN\tshare"] + [
-        f"Level_{i + 1}\t{f:.3f}\t{f / tot:.6f}" for i, f in enumerate(fs)
+        f"{r['level'].replace(' ', '_')}\t{r['forceKn']:.3f}\t{r['share']:.6f}" for r in rows
     ]
     path = export_fem_file(
         ctx, values["filename"].strip() or "pushover-pattern.txt", "\n".join(lines) + "\n"
     )
     return result(
-        summary={"levels": len(fs), "exportPath": str(path)},
+        summary={
+            "levels": len(rows),
+            "totalKn": sum(r["forceKn"] for r in rows),
+            "exportPath": str(path),
+        },
         tables=[
             table(
                 "Exported pattern vector",
-                [("level", "Level"), ("forceKn", "Force", "kN")],
-                [{"level": f"Level {i + 1}", "forceKn": f} for i, f in enumerate(fs)],
+                [("level", "Level"), ("forceKn", "Force", "kN"), ("share", "Share")],
+                rows,
             )
         ],
-        notes=[f"Vector written to {path}"],
+        notes=[source, f"Vector written to {path}"],
     )

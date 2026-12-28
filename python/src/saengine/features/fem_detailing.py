@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import io
 import math
 from typing import Any
@@ -17,16 +18,35 @@ from saengine.features import (
     feature,
     number,
     result,
+    select,
     table,
     text,
 )
 from saengine.features.fem_common import (
     concrete_rebar_defaults,
     export_fem_file,
-    load_bim,
-    load_objects,
 )
 from saengine.report.clauses import in_force
+
+
+def _schedule(ctx: FeatureContext) -> tuple[dict[str, Any], bbs.BarSchedule]:
+    """The detailed bars of the project and their bending schedule; refused without bars."""
+    root = ctx.root
+    if root is None:
+        raise FeatureInputError("Open a project folder first.")
+    with in_force(root):
+        det = detailing.detailing_model(root)
+        sched = bbs.bar_schedule(det)
+    if not sched.rows:
+        why = " ".join(str(n) for n in det.get("notes") or [])
+        raise FeatureInputError(
+            f"The project has no detailed bars yet: design the reinforcement first. {why}".strip()
+        )
+    return det, sched
+
+
+def _dims(dims: dict[str, Any]) -> str:
+    return ", ".join(f"{letter} {value:g}" for letter, value in dims.items())
 
 
 def _dxf_bytes(doc: Any) -> bytes:
@@ -308,45 +328,59 @@ def slab_detailing(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     requires_project=False,
 )
 def punching_rebar(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Design headed shear-stud rails around a slab-column punching perimeter."""
+    """Check punching at an interior column for the shear entered, and design stud rails when the
+    concrete alone is not enough."""
     fc, _ = concrete_rebar_defaults(ctx)
-    boundary = [(0.0, 0.0), (6000.0, 0.0), (6000.0, 6000.0), (0.0, 6000.0)]
-    dem = punching.Demand(vu=values["vuKn"] * 1000.0, combination="ULS")
+    c1, c2, d = values["c1Mm"], values["c2Mm"], values["dMm"]
+    # Slab edges far enough away that the column is an interior one.
+    half = max(3000.0, 2 * max(c1, c2) + 10 * d)
+    boundary = [(-half, -half), (half, -half), (half, half), (-half, half)]
+    demand = punching.Demand(vu=values["vuKn"] * 1000.0, combination="Entered here")
     with in_force(ctx.root):
-        res = punching.slab_punching(
-            (3000.0, 3000.0),
-            values["c1Mm"],
-            values["c2Mm"],
-            0.0,
-            values["dMm"],
-            boundary,
-            [dem],
-            fc,
-        )
-    layout = res.reinforcement.text if (res and res.reinforcement) else "No punching studs needed"
+        res = punching.slab_punching((0.0, 0.0), c1, c2, 0.0, d, boundary, [demand], fc)
+    if res is None:
+        raise FeatureInputError("No critical section can be drawn around this column.")
+    if res.reinforcement:
+        layout = res.reinforcement.text
+    elif res.needs_reinforcement:
+        layout = "No stud layout found: thicken the slab or enlarge the column"
+    else:
+        layout = "No punching studs needed"
     rows = [
         {
-            "perimeterMm": res.b0 if res else 0.0,
-            "phiVcKn": (res.phi_vc * res.b0 * values["dMm"] / 1000.0) if res else 0.0,
-            "utilisation": res.utilisation if res else 0.0,
+            "vuKn": values["vuKn"],
+            "perimeterMm": res.b0,
+            "phiVcKn": res.phi_vc * res.b0 * d / 1000.0,
+            "utilisation": res.utilisation,
             "studLayout": layout,
         }
     ]
     return result(
-        summary={"utilisation": rows[0]["utilisation"], "studLayout": layout},
+        summary={
+            "utilisation": res.utilisation,
+            "concreteAlonePasses": not res.needs_reinforcement,
+            "studLayout": layout,
+        },
         tables=[
             table(
                 "Punching shear stud rail design",
                 [
+                    ("vuKn", "Vu", "kN"),
                     ("perimeterMm", "b0", "mm"),
                     ("phiVcKn", "φVc", "kN"),
-                    ("utilisation", "DCR"),
+                    ("utilisation", "DCR of the concrete alone"),
                     ("studLayout", "Reinforcement"),
                 ],
                 rows,
             )
         ],
-        notes=["Computed via saengine.design.punching.slab_punching."],
+        notes=[
+            (
+                f"Interior column, concrete f'c {fc:g} MPa, no unbalanced moment. The design run checks "
+                "the slabs of the project with their moments, edges and openings."
+            ),
+            *res.notes,
+        ],
     )
 
 
@@ -395,55 +429,82 @@ def openings_trim_bars(ctx: FeatureContext, values: dict[str, Any]) -> dict[str,
     "femDetailing.rebarSchedule",
     "Rebar Schedule",
     part="fem",
-    fields=[],
+    fields=[
+        text("memberId", "Member (blank = all)", ""),
+        select(
+            "kind",
+            "Members",
+            [
+                ("", "All"),
+                ("beam", "Beams"),
+                ("column", "Columns"),
+                ("wall", "Walls"),
+                ("slab", "Slabs"),
+                ("footing", "Footings"),
+            ],
+            "",
+        ),
+    ],
     requires_project=True,
 )
 def rebar_schedule(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Generate full project bar bending schedule (BBS) from detailed BIM/Objects model."""
-    root = ctx.root
-    if root is None:
-        raise FeatureInputError("Open a project folder first.")
-    with in_force(root):
-        det = detailing.detailing_model(root)
-        sched = bbs.bar_schedule(det)
+    """The bar bending schedule of the project, or of one member: mark, size, shape, dimensions,
+    number, cutting length and mass of every bar."""
+    det, sched = _schedule(ctx)
+    member, kind = values["memberId"].strip(), values["kind"]
+    chosen = [
+        r
+        for r in sched.rows
+        if (not kind or r.kind == kind)
+        and (not member or member in (r.member, r.element) or member in r.bim)
+    ]
+    if not chosen:
+        raise FeatureInputError(f"The schedule has no bars for {member or kind}.")
     rows = [
         {
             "member": r.member,
+            "story": r.story,
             "mark": r.mark,
+            "role": r.role,
+            "size": r.size,
             "shape": r.shape,
-            "diaMm": r.dia,
-            "count": r.members * r.per_member,
+            "dims": _dims(r.dims),
+            "count": r.total_count,
             "cutMm": r.cutting_length,
+            "lengthM": r.total_length,
+            "massKg": r.mass,
+            "remarks": r.remarks or None,
         }
-        for r in sched.rows[:50]
+        for r in chosen
     ]
     return result(
-        summary={"scheduleRows": len(sched.rows)},
+        summary={
+            "scheduleRows": len(rows),
+            "bars": sum(r["count"] for r in rows),
+            "totalMassKg": sum(r["massKg"] for r in rows),
+            "standard": sched.standard.name,
+        },
         tables=[
             table(
                 "Reinforcement bar schedule",
                 [
                     ("member", "Member"),
+                    ("story", "Storey"),
                     ("mark", "Mark"),
+                    ("role", "Position"),
+                    ("size", "Type and size"),
                     ("shape", "Shape"),
-                    ("diaMm", "Ø", "mm"),
+                    ("dims", "Dimensions", "mm"),
                     ("count", "Qty"),
                     ("cutMm", "Cut Length", "mm"),
+                    ("lengthM", "Total length", "m"),
+                    ("massKg", "Mass", "kg"),
+                    ("remarks", "Remarks"),
                 ],
-                rows
-                or [
-                    {
-                        "member": "None",
-                        "mark": "-",
-                        "shape": "-",
-                        "diaMm": 0,
-                        "count": 0,
-                        "cutMm": 0,
-                    }
-                ],
+                rows,
             )
         ],
-        notes=["Generated via saengine.drawings.detailing and saengine.drawings.bbs."],
+        notes=[*sched.notes, *(str(n) for n in det.get("notes") or [])],
     )
 
 
@@ -455,24 +516,55 @@ def rebar_schedule(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any
     requires_project=True,
 )
 def bar_marking(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Group identical bar diameters, shapes, and cutting lengths under unique bar marks."""
-    root = ctx.root
-    if root is None:
-        raise FeatureInputError("Open a project folder first.")
-    with in_force(root):
-        det = detailing.detailing_model(root)
+    """The bar marks of the project: every bar with the same size, shape and dimensions carries
+    one mark, wherever it is used."""
+    det, sched = _schedule(ctx)
+    used: dict[str, list[bbs.BbsRow]] = {}
+    for r in sched.rows:
+        used.setdefault(r.mark, []).append(r)
     marks = det.get("marks") or {}
-    rows = [{"mark": str(k), "details": str(v)} for k, v in list(marks.items())[:40]]
+    rows = [
+        {
+            "mark": mark,
+            "size": same[0].size,
+            "shape": same[0].shape,
+            "dims": _dims(same[0].dims),
+            "cutMm": same[0].cutting_length,
+            "role": same[0].role,
+            "bars": sum(r.total_count for r in same),
+            "members": len({r.member for r in same}),
+            "massKg": sum(r.mass for r in same),
+        }
+        for mark, same in used.items()
+    ]
+    unused = [m for m in marks if m not in used]
     return result(
-        summary={"uniqueMarks": len(marks)},
+        summary={
+            "uniqueMarks": len(rows),
+            "bars": sum(r["bars"] for r in rows),
+            "totalMassKg": sched.total,
+        },
         tables=[
             table(
                 "Unique bar mark index",
-                [("mark", "Mark"), ("details", "Specification")],
-                rows or [{"mark": "None", "details": "-"}],
+                [
+                    ("mark", "Mark"),
+                    ("size", "Type and size"),
+                    ("shape", "Shape"),
+                    ("dims", "Dimensions", "mm"),
+                    ("cutMm", "Cut Length", "mm"),
+                    ("role", "Position"),
+                    ("bars", "Bars"),
+                    ("members", "Members"),
+                    ("massKg", "Mass", "kg"),
+                ],
+                rows,
             )
         ],
-        notes=["Assigns unique fabrication marks per diameter/shape/length signature."],
+        notes=[
+            "The marks are those of the drawings and the bar schedule.",
+            *([f"Marks without scheduled bars: {', '.join(unused)}."] if unused else []),
+        ],
     )
 
 
@@ -558,31 +650,49 @@ def splice_length(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]
     requires_project=True,
 )
 def rebar_weight(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Total project reinforcement tonnage grouped by bar diameter from BBS."""
-    root = ctx.root
-    if root is None:
-        raise FeatureInputError("Open a project folder first.")
-    with in_force(root):
-        det = detailing.detailing_model(root)
-        sched = bbs.bar_schedule(det)
-    by_dia: dict[float, float] = {}
-    for r in sched.rows:
-        kg = bbs.bar_mass(r.dia) * (r.cutting_length / 1000.0) * r.members * r.per_member
-        by_dia[r.dia] = by_dia.get(r.dia, 0.0) + kg
+    """The mass of the project's reinforcement by bar diameter and by kind of member, from the bar
+    schedule."""
+    _, sched = _schedule(ctx)
+    total = sched.total
     rows = [
-        {"diaMm": d, "massKg": kg, "massTonnes": kg / 1000.0} for d, kg in sorted(by_dia.items())
+        {
+            "diaMm": dia,
+            "lengthM": sum(r.total_length for r in sched.rows if r.dia == dia),
+            "massKg": kg,
+            "massTonnes": kg / 1000.0,
+            "sharePct": 100 * kg / total,
+        }
+        for dia, kg in sched.by_diameter.items()
     ]
-    tot_kg = sum(by_dia.values())
+    kinds = [
+        {
+            "kind": kind,
+            "massKg": sum(masses.values()),
+            "sharePct": 100 * sum(masses.values()) / total,
+        }
+        for kind, masses in sched.by_kind.items()
+    ]
     return result(
-        summary={"totalMassKg": tot_kg, "totalTonnes": tot_kg / 1000.0},
+        summary={"totalMassKg": total, "totalTonnes": total / 1000.0},
         tables=[
             table(
                 "Reinforcement tonnage by diameter",
-                [("diaMm", "Bar Ø", "mm"), ("massKg", "Mass", "kg"), ("massTonnes", "Tonnes", "t")],
-                rows or [{"diaMm": 0, "massKg": 0.0, "massTonnes": 0.0}],
-            )
+                [
+                    ("diaMm", "Bar Ø", "mm"),
+                    ("lengthM", "Length", "m"),
+                    ("massKg", "Mass", "kg"),
+                    ("massTonnes", "Tonnes", "t"),
+                    ("sharePct", "Share", "%"),
+                ],
+                rows,
+            ),
+            table(
+                "Reinforcement by kind of member",
+                [("kind", "Kind"), ("massKg", "Mass", "kg"), ("sharePct", "Share", "%")],
+                kinds,
+            ),
         ],
-        notes=["Includes nominal bar unit masses and cutting lengths."],
+        notes=["Cutting lengths with laps, without waste.", *sched.notes],
     )
 
 
@@ -769,28 +879,41 @@ def detail_title(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=True,
 )
 def bar_shape_table(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """List standard bar bending shape keys and segment definitions used in the BBS."""
-    root = ctx.root
-    if root is None:
-        raise FeatureInputError("Open a project folder first.")
-    with in_force(root):
-        det = detailing.detailing_model(root)
-        sched = bbs.bar_schedule(det)
-        s_key = bbs.shape_key(sched)
-    rows = [
-        {"shape": str(s.get("shape", s) if isinstance(s, dict) else s), "description": str(s)}
-        for s in s_key
-    ]
+    """The bending shapes used in the project's bar schedule: code, name, the dimensions to give
+    and the cutting length formula."""
+    _, sched = _schedule(ctx)
+    with in_force(ctx.root):
+        shapes = bbs.shape_key(sched)
+    rows = []
+    for s in shapes:
+        same = [r for r in sched.rows if r.shape == s["code"]]
+        rows.append(
+            {
+                "shape": s["code"],
+                "description": s["name"],
+                "letters": ", ".join(s["letters"]) or None,
+                "formula": s["formula"],
+                "marks": len({r.mark for r in same}),
+                "bars": sum(r.total_count for r in same),
+            }
+        )
     return result(
-        summary={"shapeCodes": len(rows)},
+        summary={"shapeCodes": len(rows), "standard": sched.standard.name},
         tables=[
             table(
                 "Standard bar bending shape key",
-                [("shape", "Shape"), ("description", "Definition")],
-                rows or [{"shape": "00", "description": "Straight bar"}],
+                [
+                    ("shape", "Shape"),
+                    ("description", "Name"),
+                    ("letters", "Dimensions"),
+                    ("formula", "Cutting length"),
+                    ("marks", "Marks"),
+                    ("bars", "Bars"),
+                ],
+                rows,
             )
         ],
-        notes=["Generated via saengine.drawings.bbs.shape_key."],
+        notes=["In the formulas d is the bar diameter and r the bend radius.", *sched.notes],
     )
 
 
@@ -843,28 +966,59 @@ def bending_diagram(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     requires_project=True,
 )
 def cutting_list(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Produce rebar shop cutting list grouped by diameter and length, exported to CSV."""
-    root = ctx.root
-    if root is None:
-        raise FeatureInputError("Open a project folder first.")
-    with in_force(root):
-        det = detailing.detailing_model(root)
-        sched = bbs.bar_schedule(det)
+    """The bars to cut, one line per grade, diameter and length with the marks they serve, written
+    to CSV."""
+    _, sched = _schedule(ctx)
+    groups: dict[tuple[str, float, float], list[bbs.BbsRow]] = {}
+    for r in sched.rows:
+        groups.setdefault((r.material, r.dia, r.cutting_length), []).append(r)
     rows = [
-        {"mark": r.mark, "diaMm": r.dia, "cutMm": r.cutting_length, "qty": r.members * r.per_member}
-        for r in sched.rows
+        {
+            "grade": grade,
+            "diaMm": dia,
+            "cutMm": cut,
+            "qty": sum(r.total_count for r in same),
+            "lengthM": sum(r.total_length for r in same),
+            "massKg": sum(r.mass for r in same),
+            "marks": ", ".join(dict.fromkeys(r.mark for r in same)),
+        }
+        for (grade, dia, cut), same in sorted(
+            groups.items(), key=lambda g: (g[0][0], g[0][1], -g[0][2])
+        )
     ]
-    csv_lines = ["mark,dia_mm,cut_mm,qty"] + [
-        f"{r['mark']},{r['diaMm']},{r['cutMm']},{r['qty']}" for r in rows
-    ]
-    path = export_fem_file(ctx, "rebar-cutting-list.csv", "\n".join(csv_lines) + "\n")
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(["grade", "dia_mm", "cut_mm", "qty", "length_m", "mass_kg", "marks"])
+    for r in rows:
+        writer.writerow(
+            [
+                *(r[k] for k in ("grade", "diaMm", "cutMm", "qty")),
+                round(r["lengthM"], 3),
+                round(r["massKg"], 2),
+                r["marks"],
+            ]
+        )
+    path = export_fem_file(ctx, "rebar-cutting-list.csv", buffer.getvalue())
     return result(
-        summary={"items": len(rows), "csvPath": str(path)},
+        summary={
+            "items": len(rows),
+            "bars": sum(r["qty"] for r in rows),
+            "totalMassKg": sched.total,
+            "csvPath": str(path),
+        },
         tables=[
             table(
                 "Shop rebar cutting list",
-                [("mark", "Mark"), ("diaMm", "Ø", "mm"), ("cutMm", "Length", "mm"), ("qty", "Qty")],
-                rows[:40] or [{"mark": "-", "diaMm": 0, "cutMm": 0, "qty": 0}],
+                [
+                    ("grade", "Grade"),
+                    ("diaMm", "Ø", "mm"),
+                    ("cutMm", "Length", "mm"),
+                    ("qty", "Qty"),
+                    ("lengthM", "Total length", "m"),
+                    ("massKg", "Mass", "kg"),
+                    ("marks", "Marks"),
+                ],
+                rows,
             )
         ],
         notes=[f"Cutting list exported to {path}"],
@@ -922,35 +1076,46 @@ def assembly_detail(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     requires_project=False,
 )
 def delivery_marks(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Generate unique site delivery tags for prefabricated reinforcement cages from BIM."""
-    bim = load_bim(ctx)
-    _, objs = load_objects(ctx)
-    rows = []
-    if bim:
-        for el in bim.elements[:35]:
-            eid = str(getattr(el, "id", ""))
-            t = str(getattr(el, "type", ""))
-            rows.append(
-                {
-                    "deliveryTag": f"CAGE-{eid}",
-                    "member": eid,
-                    "type": t,
-                    "kind": str(getattr(objs.get(t), "kind", "-")),
-                }
-            )
+    """A delivery tag for the reinforcement cage of each member in the bar schedule, with its bars
+    and mass, storey by storey."""
+    _, sched = _schedule(ctx)
+    cages: dict[tuple[str | None, str], list[bbs.BbsRow]] = {}
+    for r in sched.rows:
+        cages.setdefault((r.story, r.member), []).append(r)
+    rows = [
+        {
+            "deliveryTag": f"CAGE-{same[0].element}",
+            "member": member,
+            "kind": same[0].kind,
+            "story": story,
+            "marks": len({r.mark for r in same}),
+            "bars": sum(r.total_count for r in same),
+            "massKg": sum(r.mass for r in same),
+        }
+        for (story, member), same in cages.items()
+    ]
+    heaviest = max(rows, key=lambda r: r["massKg"])
     return result(
-        summary={"taggedCages": len(rows)},
+        summary={
+            "taggedCages": len(rows),
+            "totalMassKg": sched.total,
+            "heaviestCage": heaviest["deliveryTag"],
+            "heaviestMassKg": heaviest["massKg"],
+        },
         tables=[
             table(
                 "Prefabricated cage delivery tags",
                 [
                     ("deliveryTag", "Delivery Tag"),
                     ("member", "Member"),
-                    ("type", "Type"),
                     ("kind", "Kind"),
+                    ("story", "Storey"),
+                    ("marks", "Bar marks"),
+                    ("bars", "Bars"),
+                    ("massKg", "Mass", "kg"),
                 ],
-                rows or [{"deliveryTag": "CAGE-1", "member": "B1", "type": "-", "kind": "beam"}],
+                rows,
             )
         ],
-        notes=["Traceable delivery marks tie shop cages to erection sequence."],
+        notes=["Beams whose bars run over several spans make one cage: its tag names them all."],
     )

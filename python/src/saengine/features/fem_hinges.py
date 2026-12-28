@@ -7,7 +7,6 @@ from typing import Any
 
 from saengine.features import (
     FeatureContext,
-    FeatureInputError,
     feature,
     number,
     result,
@@ -15,15 +14,60 @@ from saengine.features import (
     table,
     text,
 )
-from saengine.features.fem_common import (
-    concrete_rebar_defaults,
-    export_fem_file,
-    format_json,
-    optional_osmodel,
-    require_results,
+from saengine.features.fem_capacity import (
+    CASE,
+    CASES,
+    CHECK_COLUMNS,
+    COMPONENT,
+    MEMBER,
+    STEP,
+    check_summary,
+    markdown,
+    member_checks,
+    of_member,
+    passes,
+    pushover_model,
+    pushover_run,
+    pushover_runs,
+    warnings,
 )
-from saengine.fem import acceptance, hinges
+from saengine.features.fem_common import concrete_rebar_defaults, export_fem_file, format_json
+from saengine.fem import hinges
 from saengine.report.clauses import in_force
+
+MODEL_NOTE = (
+    "Read from the fibre model of the pushover: a hinge is a member end with bars or steel."
+)
+HINGE_COLUMNS = [
+    ("name", "Hinge"),
+    ("member", "Member"),
+    ("end", "End"),
+    ("component", "Component"),
+    ("section", "Section"),
+    ("elementId", "Element"),
+    ("lengthM", "Member length", "m"),
+]
+
+
+def _hinge_rows(ctx: FeatureContext, member: str = "") -> list[dict[str, Any]]:
+    """The hinges of the pushover model, whether it has been run or not."""
+    _, model = pushover_model(ctx)
+    with in_force(ctx.root):
+        found = hinges.assign(model)
+    names = {int(s["id"]): s["name"] for s in model["sections"]}
+    elements = {int(e["id"]): e for e in model["elements"]}
+    return [
+        {
+            "name": h.id,
+            "member": h.member,
+            "end": h.end,
+            "component": COMPONENT.get(h.component, h.component),
+            "section": names.get(int(elements[h.element].get("section_id") or 0)),
+            "elementId": h.element,
+            "lengthM": h.length,
+        }
+        for h in of_member(found, member, lambda h: h.member)
+    ]
 
 
 @feature(
@@ -102,20 +146,28 @@ def define_hinge(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=False,
 )
 def hinge_types(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """List supported plastic hinge component types from the active code pack."""
+    """List the hinge component types and which of them the active code pack has rules for."""
     with in_force(ctx.root):
         tbl = hinges.table()
-    rows = [{"component": c, "configuredInPack": tbl is not None} for c in hinges.COMPONENTS]
+    ruled = tbl.components if tbl is not None else {}
+    rows = [
+        {"component": COMPONENT.get(c, c), "id": c, "configuredInPack": c in ruled}
+        for c in hinges.COMPONENTS
+    ]
     return result(
-        summary={"componentTypes": len(rows), "packTableLoaded": tbl is not None},
+        summary={"componentTypes": len(rows), "withPackRule": len(ruled)},
         tables=[
             table(
                 "Supported hinge component types",
-                [("component", "Component"), ("configuredInPack", "Pack Rule")],
+                [("component", "Component"), ("id", "Id"), ("configuredInPack", "Pack rule")],
                 rows,
             )
         ],
-        notes=["Hinge modelling parameters are read from active code pack pushover.hinges."],
+        notes=[
+            "The code pack in force has rotation limits for the components marked."
+            if ruled
+            else "The code pack in force has no hinge rotation limits; it checks the strains."
+        ],
     )
 
 
@@ -123,34 +175,16 @@ def hinge_types(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     "femHinges.autoHinge",
     "Auto Hinge",
     part="fem",
-    fields=[],
+    fields=[MEMBER],
     requires_project=True,
 )
 def auto_hinge(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Automatically assign plastic hinge monitors to frame and wall ends in 08 FEM/model.osmodel."""
-    _, model = optional_osmodel(ctx)
-    if model is None:
-        raise FeatureInputError("Derive 08 FEM/model.osmodel first for automatic hinge assignment.")
-    with in_force(ctx.root):
-        assigned = hinges.assign(model)
-    rows = [
-        {
-            "name": getattr(h, "name", ""),
-            "component": getattr(h, "component", ""),
-            "elementId": getattr(h, "element_id", ""),
-        }
-        for h in assigned[:40]
-    ]
+    """List the hinges the pushover follows at the frame and wall ends of its model."""
+    rows = _hinge_rows(ctx, values["memberId"])
     return result(
-        summary={"assignedHinges": len(assigned)},
-        tables=[
-            table(
-                "Auto-assigned member plastic hinges",
-                [("name", "Hinge"), ("component", "Component"), ("elementId", "Element")],
-                rows or [{"name": "None", "component": "-", "elementId": "-"}],
-            )
-        ],
-        notes=["Assigned via saengine.fem.hinges.assign."],
+        summary={"assignedHinges": len(rows), "members": len({r["member"] for r in rows})},
+        tables=[table("Hinges of the pushover model", HINGE_COLUMNS, rows)],
+        notes=[MODEL_NOTE],
     )
 
 
@@ -168,7 +202,7 @@ def auto_hinge(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=False,
 )
 def hinge_overrides(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Create a custom member hinge parameter override record."""
+    """Write down other hinge limits for a member, to compare by hand."""
     rows = [
         {"member": values["memberId"], "limit": "IO", "rotRad": values["ioLimitRad"]},
         {"member": values["memberId"], "limit": "LS", "rotRad": values["lsLimitRad"]},
@@ -183,7 +217,7 @@ def hinge_overrides(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
                 rows,
             )
         ],
-        notes=["Overrides default pack hinge acceptance rotations for the specified member."],
+        notes=["Not stored: the pushover checks keep the limits of the code pack."],
     )
 
 
@@ -191,33 +225,22 @@ def hinge_overrides(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
     "femHinges.hingeStates",
     "Hinge States",
     part="fem",
-    fields=[],
+    fields=[CASE, STEP, MEMBER],
     requires_project=True,
 )
 def hinge_states(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Classify IO, LS, and CP plastic hinge states from analyzed pushover results."""
-    out_dir, model_path = require_results(ctx)
-    runs = acceptance.pushover_results(out_dir, model_path)
-    if not runs:
-        raise FeatureInputError("No pushover results found in 08 FEM/model.results.")
-    rows = [
-        {
-            "case": str(r.get("name", "")),
-            "steps": int(r.get("steps") or 0),
-            "maxShearKn": float(r.get("maxShearKn") or 0.0),
-        }
-        for r in runs
-    ]
+    """The state of every member at a step of a pushover, against the limits of the code pack."""
+    run = pushover_run(ctx, values)
+    step = run.step_of(values["step"])
+    rows = of_member(member_checks(ctx, run, step), values["memberId"])
+    states: dict[str, int] = {}
+    for r in rows:
+        states[r["state"]] = states.get(r["state"], 0) + 1
     return result(
-        summary={"pushoverCases": len(rows)},
-        tables=[
-            table(
-                "Pushover hinge state runs",
-                [("case", "Case"), ("steps", "Steps"), ("maxShearKn", "V_max", "kN")],
-                rows,
-            )
-        ],
-        notes=["Evaluates chord rotation demands against IO, LS, and CP thresholds."],
+        summary={"case": run.label, "at": run.where(step), **check_summary(rows), **states},
+        tables=[table(f"States at {run.where(step)}, {run.label}", CHECK_COLUMNS, rows)],
+        notes=["Limits of the code pack in force. The worst member comes first."],
+        problems=run.warnings,
     )
 
 
@@ -612,33 +635,22 @@ def end_hinges(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     "femHinges.hingeLabels",
     "Hinge Labels",
     part="fem",
-    fields=[],
+    fields=[MEMBER],
     requires_project=True,
 )
 def hinge_labels(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Generate standardized hinge ID labels from 08 FEM/model.osmodel elements."""
-    _, model = optional_osmodel(ctx)
-    if model is None:
-        raise FeatureInputError("Derive 08 FEM/model.osmodel first to generate hinge labels.")
-    with in_force(ctx.root):
-        assigned = hinges.assign(model)
-    rows = [
-        {
-            "label": f"H-{getattr(h, 'element_id', i)}-{getattr(h, 'end', 'i')}",
-            "component": getattr(h, "component", ""),
-        }
-        for i, h in enumerate(assigned[:40])
-    ]
+    """The label of every hinge as the results name it: the member and its end."""
+    rows = [{**r, "label": r["name"]} for r in _hinge_rows(ctx, values["memberId"])]
     return result(
-        summary={"labelledHinges": len(assigned)},
+        summary={"labelledHinges": len(rows)},
         tables=[
             table(
-                "Model hinge label registry",
-                [("label", "Label"), ("component", "Component")],
-                rows or [{"label": "None", "component": "-"}],
+                "Hinge labels",
+                [("label", "Label"), *HINGE_COLUMNS[1:4], ("elementId", "Element")],
+                rows,
             )
         ],
-        notes=["Unique identifiers map 3D view markers to rotation history tables."],
+        notes=[MODEL_NOTE, "End i is the start of the member, j its far end."],
     )
 
 
@@ -730,27 +742,48 @@ def force_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=True,
 )
 def hinge_audit(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Audit model elements for hinge assignment completeness and missing backbone rules."""
-    _, model = optional_osmodel(ctx)
-    if model is None:
-        raise FeatureInputError("Derive 08 FEM/model.osmodel first to audit hinge definitions.")
+    """Find the frame members the pushover cannot follow: without a hinge or a code pack rule."""
+    _, model = pushover_model(ctx)
+    found = _hinge_rows(ctx)
+    frames = [e for e in model["elements"] if "BeamColumn" in e["type"]]
+    members = {str(e.get("name") or e["id"]).split("#")[0] for e in frames}
+    hinged = {r["member"].split("#")[0] for r in found}
     with in_force(ctx.root):
-        assigned = hinges.assign(model)
-    n_frames = sum(1 for e in model.get("elements", []) if "BeamColumn" in str(e.get("type", "")))
+        tbl = hinges.table()
+    ruled = {COMPONENT.get(c, c) for c in tbl.components} if tbl is not None else None
+    missing = [
+        {"member": m, "issue": "no hinge: it stays elastic"} for m in sorted(members - hinged)
+    ]
+    if ruled is not None:
+        missing += [
+            {"member": r["name"], "issue": f"no rotation limits for a {r['component']}"}
+            for r in found
+            if r["component"] not in ruled
+        ]
     rows = [
-        {"metric": "Frame elements in model", "count": n_frames},
-        {"metric": "Assigned plastic hinges", "count": len(assigned)},
+        {"metric": "Frame elements in the pushover model", "count": len(frames)},
+        {"metric": "Frame members", "count": len(members)},
+        {"metric": "Members with hinges", "count": len(hinged)},
+        {"metric": "Hinges", "count": len(found)},
+        {"metric": "Open items", "count": len(missing)},
     ]
     return result(
-        summary={"frameElements": n_frames, "assignedHinges": len(assigned)},
+        summary={
+            "frameElements": len(frames),
+            "frameMembers": len(members),
+            "assignedHinges": len(found),
+            "openItems": len(missing),
+        },
         tables=[
-            table(
-                "Plastic hinge definition audit",
-                [("metric", "Audit Item"), ("count", "Count")],
-                rows,
-            )
+            table("Hinge audit", [("metric", "Audit item"), ("count", "Count")], rows),
+            table("Open items", [("member", "Member"), ("issue", "Issue")], missing),
         ],
-        notes=["Confirms all inelastic frame ends have valid hinge acceptance parameters."],
+        notes=[
+            MODEL_NOTE,
+            "The code pack in force checks strains, so no hinge rotation limits are needed."
+            if ruled is None
+            else "The rotation limits come from the code pack in force.",
+        ],
     )
 
 
@@ -758,33 +791,35 @@ def hinge_audit(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     "femHinges.hingeRatio",
     "Hinge Ratio",
     part="fem",
-    fields=[],
+    fields=[CASES, MEMBER],
     requires_project=True,
 )
 def hinge_ratio(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Evaluate demand-to-capacity ratios across analyzed pushover hinges."""
-    out_dir, model_path = require_results(ctx)
-    runs = acceptance.pushover_results(out_dir, model_path)
-    if not runs:
-        raise FeatureInputError("No pushover hinge results found in 08 FEM/model.results.")
-    rows = [
-        {
-            "case": str(r.get("name", "")),
-            "steps": int(r.get("steps") or 0),
-            "maxDispMm": float(r.get("maxDispMm") or 0.0),
-        }
-        for r in runs
-    ]
+    """The highest demand over limit of every member, over all pushovers."""
+    runs = pushover_runs(ctx, values["case"])
+    rows = [r for run in runs for r in member_checks(ctx, run, run.judged)]
+    rows = of_member(rows, values["memberId"])
+    worst: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        if r["ok"] is None:
+            continue
+        kept = worst.get(r["member"])
+        if kept is None or (r["ratio"] is None, r["ratio"] or 0.0) > (
+            kept["ratio"] is None,
+            kept["ratio"] or 0.0,
+        ):
+            worst[r["member"]] = r
+    shown = sorted(
+        worst.values(), key=lambda r: (r["ratio"] is not None, -(r["ratio"] or 0.0), r["member"])
+    )
     return result(
-        summary={"casesEvaluated": len(rows)},
-        tables=[
-            table(
-                "Pushover hinge ratio summary",
-                [("case", "Case"), ("steps", "Steps"), ("maxDispMm", "Max Δ", "mm")],
-                rows,
-            )
-        ],
-        notes=["Reads hinge deformation demands from PushoverResults."],
+        summary={
+            **check_summary(rows),
+            "passes": passes(runs, rows, every_hazard=not values["memberId"].strip()),
+        },
+        tables=[table("Governing demand over limit per member", CHECK_COLUMNS, shown)],
+        notes=[f"{run.label}: at {run.where(run.judged)}." for run in runs],
+        problems=warnings(runs),
     )
 
 
@@ -796,18 +831,69 @@ def hinge_ratio(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=True,
 )
 def hinge_report(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Export plastic hinge definitions and pushover statuses to Markdown in 08 FEM/exports/."""
-    out_dir, model_path = require_results(ctx)
-    runs = acceptance.pushover_results(out_dir, model_path)
-    if not runs:
-        raise FeatureInputError("No pushover results found in 08 FEM/model.results.")
-    lines = ["# Plastic Hinge Assessment Report", "", f"- Pushover cases: {len(runs)}"]
-    path = export_fem_file(ctx, "hinge-report.md", "\n".join(lines) + "\n")
-    rows = [{"case": str(r.get("name", "")), "steps": int(r.get("steps") or 0)} for r in runs]
+    """Write the hinges that yielded and the member checks of every pushover to Markdown."""
+    runs = pushover_runs(ctx)
+    lines, rows = ["# Plastic hinges", ""], []
+    for run in runs:
+        checks = member_checks(ctx, run, run.judged)
+        found = check_summary(checks)
+        yielded = sorted(run.yielded(run.judged), key=lambda e: e.disp)
+        rows.append(
+            {
+                "case": run.code,
+                "steps": run.last,
+                "at": run.where(run.judged),
+                "hinges": len(run.ends),
+                "yielded": len(yielded),
+                **found,
+                "ok": passes([run], checks),
+            }
+        )
+        lines += [
+            f"## {run.label}",
+            "",
+            f"At {run.where(run.judged)}: {len(yielded)} of {len(run.ends)} hinges yielded.",
+            "",
+            *markdown(
+                [("hinge", "Hinge"), ("kind", "Component"), ("disp", "Roof at first yield", "mm")],
+                [
+                    {
+                        "hinge": e.label,
+                        "kind": COMPONENT.get(e.hinge.component, e.hinge.component),
+                        "disp": float(e.disp),
+                    }
+                    for e in yielded
+                ],
+            ),
+            "",
+            *markdown(CHECK_COLUMNS, checks),
+            "",
+            *(f"- {w}" for w in run.warnings),
+            "",
+        ]
+    path = export_fem_file(ctx, "hinge-report.md", "\n".join(lines).rstrip() + "\n")
     return result(
         summary={"casesReported": len(rows), "reportPath": str(path)},
-        tables=[table("Hinge report summary", [("case", "Case"), ("steps", "Steps")], rows)],
+        tables=[
+            table(
+                "Hinge report",
+                [
+                    ("case", "Case"),
+                    ("steps", "Steps"),
+                    ("at", "Checked at"),
+                    ("hinges", "Hinges"),
+                    ("yielded", "Yielded"),
+                    ("failed", "Over the limit"),
+                    ("notCovered", "Not covered by the limits"),
+                    ("worstRatio", "Worst demand/limit"),
+                    ("worstMember", "Worst member"),
+                    ("ok", "OK"),
+                ],
+                rows,
+            )
+        ],
         notes=[f"Report written to {path}"],
+        problems=warnings(runs),
     )
 
 
@@ -853,32 +939,14 @@ def hinge_plot(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     requires_project=True,
 )
 def export_hinge_data(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Export model plastic hinge assignments to JSON inside 08 FEM/exports/."""
-    _, model = optional_osmodel(ctx)
-    if model is None:
-        raise FeatureInputError("Derive 08 FEM/model.osmodel first to export hinge definitions.")
-    with in_force(ctx.root):
-        assigned = hinges.assign(model)
-    data = [
-        {
-            "name": getattr(h, "name", ""),
-            "component": getattr(h, "component", ""),
-            "element": getattr(h, "element_id", ""),
-        }
-        for h in assigned
-    ]
+    """Export the hinges of the pushover model to JSON inside 08 FEM/exports/."""
+    rows = _hinge_rows(ctx)
     path = export_fem_file(
-        ctx, values["filename"].strip() or "hinge-definitions.json", format_json(data)
+        ctx, values["filename"].strip() or "hinge-definitions.json", format_json(rows)
     )
     return result(
-        summary={"hingesExported": len(data), "exportPath": str(path)},
-        tables=[
-            table(
-                "Exported hinge definitions",
-                [("name", "Name"), ("component", "Component"), ("element", "Element")],
-                data[:25] or [{"name": "None", "component": "-", "element": "-"}],
-            )
-        ],
+        summary={"hingesExported": len(rows), "exportPath": str(path)},
+        tables=[table("Exported hinge definitions", HINGE_COLUMNS, rows)],
         notes=[f"Hinge data exported to {path}"],
     )
 

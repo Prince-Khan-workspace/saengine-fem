@@ -11,12 +11,12 @@ from saengine.design import (
     ductile_members,
     overstrength,
     seismic_detailing,
-    seismic_rules,
     walls,
 )
 from saengine.drawings import detailing
 from saengine.features import (
     FeatureContext,
+    FeatureInputError,
     feature,
     link,
     number,
@@ -24,6 +24,7 @@ from saengine.features import (
     select,
     table,
 )
+from saengine.features.design_results import members, status
 from saengine.features.fem_common import (
     concrete_rebar_defaults,
     export_fem_file,
@@ -33,6 +34,131 @@ from saengine.features.fem_common import (
     load_settings,
 )
 from saengine.report.clauses import in_force
+
+#: The fields of a combination row that are not load factors.
+_COMBINATION_TEXT = ("name", "clause")
+
+
+def _factor_text(combination: dict[str, Any]) -> str:
+    """The loads of a combination with their factors, e.g. ``1.29 D + 1 L - 3 EX``."""
+    parts = [
+        f"{'-' if value < 0 else '+'} {abs(value):g} {load}"
+        for load, value in combination.items()
+        if load not in _COMBINATION_TEXT and isinstance(value, int | float) and value
+    ]
+    return " ".join(parts).removeprefix("+ ")
+
+
+def _scope(ctx: FeatureContext) -> dict[str, Any]:
+    """What earthquake detailing the project needs, by the code pack in force."""
+    settings = load_settings(ctx)
+    objects, _ = load_objects(ctx)
+    materials, _ = load_materials(ctx)
+    with in_force(ctx.root):
+        scope, _ = seismic_detailing.scope_of(
+            settings, materials, objects, load_bim(ctx), root=ctx.root
+        )
+    return scope
+
+
+def _scope_tables(scope: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """The summary and the tables that describe a scope."""
+    items = [
+        ("Structural system", scope.get("systemName") or scope.get("system")),
+        ("Seismic design category", scope.get("sdc")),
+        ("Seismic zone", scope.get("zone")),
+        ("Response modification factor R", scope.get("R")),
+        ("Deflection amplification factor Cd", scope.get("Cd")),
+        ("Overstrength factor Ω0", scope.get("Omega0")),
+        ("Detailing level", scope.get("detailingLevel")),
+        ("Height [m]", scope.get("height")),
+    ]
+    provisions = [
+        {
+            "provision": key,
+            "title": p.get("title"),
+            "applies": "Yes" if p.get("applies") else "No",
+            "to": p.get("members"),
+            "why": p.get("reason"),
+        }
+        for key, p in (scope.get("applies") or {}).items()
+    ]
+    checks = [
+        {
+            "name": c.get("name"),
+            "demand": c.get("demand"),
+            "capacity": c.get("capacity"),
+            "unit": c.get("unit"),
+            "utilisation": c.get("utilisation"),
+            "status": status(c),
+            "note": c.get("note"),
+        }
+        for c in scope.get("checks") or []
+    ]
+    groups: dict[tuple[Any, ...], int] = {}
+    for m in (scope.get("members") or {}).values():
+        key = (m.get("kind"), m.get("role"), ", ".join(m.get("provisions") or []) or None)
+        groups[key] = groups.get(key, 0) + 1
+    summary = {
+        "system": scope.get("systemName") or scope.get("system"),
+        "sdc": scope.get("sdc"),
+        "detailingLevel": scope.get("detailingLevel"),
+        "provisionsThatApply": sum(p["applies"] == "Yes" for p in provisions),
+        "projectChecks": len(checks),
+        "projectChecksFailed": sum(c["status"] == "Fail" for c in checks),
+        "discontinuities": len(scope.get("discontinuities") or []),
+    }
+    tables = [
+        table(
+            "Seismic system",
+            [("item", "Item"), ("value", "Value")],
+            [{"item": item, "value": value} for item, value in items if value is not None],
+        ),
+        table(
+            "Detailing provisions",
+            [
+                ("provision", "Provision"),
+                ("title", "Title"),
+                ("applies", "Applies"),
+                ("to", "To"),
+                ("why", "Why"),
+            ],
+            provisions,
+        ),
+        table(
+            "Checks of the materials and the system",
+            [
+                ("name", "Check"),
+                ("demand", "Demand"),
+                ("capacity", "Limit"),
+                ("unit", "Unit"),
+                ("utilisation", "DCR"),
+                ("status", "Status"),
+                ("note", "Note"),
+            ],
+            checks,
+        ),
+        table(
+            "Members by role",
+            [
+                ("kind", "Kind"),
+                ("role", "Role"),
+                ("provisions", "Provisions"),
+                ("members", "Members"),
+            ],
+            [
+                {"kind": kind, "role": role, "provisions": provisions_, "members": count}
+                for (kind, role, provisions_), count in groups.items()
+            ],
+        ),
+    ]
+    return summary, tables
+
+
+def _cell(value: Any) -> str:
+    if value is None:
+        return "-"
+    return f"{value:.4g}" if isinstance(value, float) else str(value).replace("|", "/")
 
 
 @feature(
@@ -208,29 +334,16 @@ def confinement_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, 
     requires_project=False,
 )
 def capacity_design_feature(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Inspect capacity-design and ductile seismic detailing scope for the active project."""
-    settings = load_settings(ctx)
-    _, objs = load_objects(ctx)
-    _, mats = load_materials(ctx)
-    bim = load_bim(ctx)
+    """The earthquake detailing the project needs: its system and category, the provisions that
+    apply to its members, and the checks of its materials."""
     with in_force(ctx.root):
-        cap_sel = capacity_design.selected()
-        scope = seismic_detailing.scope_of(settings, mats, objs, bim, root=ctx.root)
-    rows = [
-        {"item": str(k), "value": str(v)}
-        for k, v in (scope.items() if isinstance(scope, dict) else [("items", len(scope))])
-    ]
-    return result(
-        summary={"capacityDesignSelected": cap_sel, "scopeEntries": len(rows)},
-        tables=[
-            table(
-                "Seismic capacity design & detailing scope",
-                [("item", "Parameter"), ("value", "Value")],
-                rows[:30] or [{"item": "Scope", "value": "Default"}],
-            )
-        ],
-        notes=["Evaluated from active code pack seismic detailing and ductility rules."],
-    )
+        chosen = capacity_design.selected()
+    scope = _scope(ctx)
+    summary, tables = _scope_tables(scope)
+    notes = [str(n) for n in scope.get("notes") or []]
+    if not scope.get("members"):
+        notes.insert(0, "There are no members yet: draw the frame to see what applies to them.")
+    return result(summary={"capacityDesignSelected": chosen, **summary}, tables=tables, notes=notes)
 
 
 @feature(
@@ -243,28 +356,34 @@ def capacity_design_feature(ctx: FeatureContext, values: dict[str, Any]) -> dict
     requires_project=False,
 )
 def overstrength_factor(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compute amplified overstrength seismic combinations Em = Ω0·QE + 0.2·SDS·D."""
+    """The earthquake combinations with the overstrength factor Ω0 and the vertical earthquake
+    effect, for the members that must stay elastic."""
     settings = load_settings(ctx)
-    om = values["omega0Override"] if values["omega0Override"] > 0 else None
+    given = values["omega0Override"] or None
     with in_force(ctx.root):
-        em = overstrength.em_factors(settings, omega=om)
-        combos = overstrength.omega_combinations(settings, omega=om)
+        em = overstrength.em_factors(settings, omega=given)
+        combos = overstrength.omega_combinations(settings, omega=given)
     rows = [
-        {"name": str(c.get("name", "")), "factors": str(c.get("factors", ""))} for c in combos[:12]
+        {"name": c["name"], "factors": _factor_text(c), "clause": c.get("clause")} for c in combos
     ]
     return result(
         summary={
-            "omega0": float(em.get("omega", 3.0)) if isinstance(em, dict) else 3.0,
+            "omega0": em["omega"],
+            "verticalEffectOfDead": em["ev"],
             "combinations": len(rows),
         },
         tables=[
             table(
                 "Overstrength seismic combinations (Ω0·E)",
-                [("name", "Combination"), ("factors", "Factors")],
-                rows or [{"name": "1.2D + Ω0 E", "factors": str(em)}],
+                [("name", "Combination"), ("factors", "Factors"), ("clause", "Basis")],
+                rows,
             )
         ],
-        notes=["Computed via saengine.design.overstrength."],
+        notes=[
+            "Ω0 as entered here." if given else "Ω0 of the structural system in the settings.",
+            str(em["clause"]),
+            *([] if rows else ["The settings have no earthquake combinations."]),
+        ],
     )
 
 
@@ -286,7 +405,7 @@ def shear_demand(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     ve_total = ve_sway + values["gravityShearKn"]
     rows = [
         {
-            "plasticShearKn": ve_sway,
+            "plasticHingeShearKn": ve_sway,
             "gravityShearKn": values["gravityShearKn"],
             "capacityDesignShearKn": ve_total,
         }
@@ -328,7 +447,8 @@ def shear_demand(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
 def ductility_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Compute required curvature ductility factor μ_φ from q0 and period ratio T1/Tc."""
     with in_force(ctx.root):
-        if curvature_ductility.rules() is not None:
+        own = curvature_ductility.rules() is not None
+        if own:
             mu_phi = curvature_ductility.curvature_ductility(
                 values["q0"], values["t1S"], values["tcS"], ductility=values["ductilityClass"]
             )
@@ -347,7 +467,12 @@ def ductility_check(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, An
                 rows,
             )
         ],
-        notes=["Evaluated via saengine.design.curvature_ductility."],
+        notes=[
+            "By the curvature ductility rule of the code pack in force."
+            if own
+            else "The code pack in force has no curvature ductility rule: the general relation "
+            "2 q0 - 1 (T1 >= Tc) or 1 + 2 (q0 - 1) Tc / T1 is used, for information only."
+        ],
     )
 
 
@@ -472,25 +597,83 @@ def anchorage_detail(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, A
     requires_project=True,
 )
 def seismic_report(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
-    """Compile seismic detailing scope, SDC, and material compliance to Markdown."""
-    settings = load_settings(ctx)
-    _, objs = load_objects(ctx)
-    _, mats = load_materials(ctx)
-    bim = load_bim(ctx)
-    with in_force(ctx.root):
-        sdc, zone = seismic_rules.seismic_design_category(settings)
-        scope = seismic_detailing.scope_of(settings, mats, objs, bim, root=ctx.root)
-    md = f"# Seismic Detailing Compliance Report\n\n- SDC: {sdc}\n- Zone: {zone}\n- Scope entries: {len(scope) if isinstance(scope, (dict, list)) else 0}\n"
-    path = export_fem_file(ctx, "seismic-detailing-report.md", md)
-    rows = [
-        {"item": "Seismic Design Category", "value": str(sdc or "-")},
-        {"item": "Seismic Zone", "value": str(zone or "-")},
-        {"item": "Report Path", "value": str(path)},
-    ]
+    """The earthquake detailing of the project in one Markdown report: what applies, the checks of
+    the materials, and the detailing checks of the last design run."""
+    scope = _scope(ctx)
+    summary, tables = _scope_tables(scope)
+    problems = []
+    rows: list[dict[str, Any]] = []
+    try:
+        checked = members(ctx)
+    except FeatureInputError as error:
+        problems.append(f"The members are not in this report. {error}")
+    else:
+        for m in checked:
+            found = [c for c in m["checks"] if str(c.get("name", "")).startswith("Detailing:")]
+            if not found:
+                continue
+            worst = max(found, key=lambda c: (status(c) == "Fail", c["utilisation"]))
+            failed = [c for c in found if status(c) == "Fail"]
+            rows.append(
+                {
+                    "member": m["member"],
+                    "kind": m.get("kind"),
+                    "checks": len(found),
+                    "failed": len(failed),
+                    "check": str(worst["name"]).removeprefix("Detailing: "),
+                    "demand": worst.get("demand"),
+                    "capacity": worst.get("capacity"),
+                    "unit": worst.get("unit"),
+                    "utilisation": worst["utilisation"],
+                    "status": status(worst),
+                }
+            )
+        rows.sort(key=lambda r: (-r["failed"], -r["utilisation"]))
+        if not rows:
+            problems.append("The last design run made no earthquake detailing checks.")
+    members_table = table(
+        "Detailing checks of the members",
+        [
+            ("member", "Member"),
+            ("kind", "Kind"),
+            ("checks", "Checks"),
+            ("failed", "Failed"),
+            ("check", "Governing check"),
+            ("demand", "Demand"),
+            ("capacity", "Limit"),
+            ("unit", "Unit"),
+            ("utilisation", "DCR"),
+            ("status", "Status"),
+        ],
+        rows,
+    )
+    tables.append(members_table)
+    lines = ["# Seismic Detailing Report", ""]
+    for t in tables:
+        lines += [f"## {t['title']}", ""]
+        if not t["rows"]:
+            lines += ["None.", ""]
+            continue
+        keys = [c["key"] for c in t["columns"]]
+        lines += [
+            "| " + " | ".join(c["title"] for c in t["columns"]) + " |",
+            "|" + "---|" * len(keys),
+        ]
+        lines += ["| " + " | ".join(_cell(r.get(k)) for k in keys) + " |" for r in t["rows"]]
+        lines.append("")
+    notes = [str(n) for n in scope.get("notes") or []]
+    lines += ["## Notes", "", *(f"- {n}" for n in [*problems, *notes])]
+    path = export_fem_file(ctx, "seismic-detailing-report.md", "\n".join(lines) + "\n")
     return result(
-        summary={"sdc": str(sdc or "-"), "reportPath": str(path)},
-        tables=[table("Seismic detailing report", [("item", "Item"), ("value", "Value")], rows)],
-        notes=[f"Report exported to {path}"],
+        summary={
+            **summary,
+            "membersChecked": len(rows),
+            "membersFailed": sum(r["failed"] > 0 for r in rows),
+            "reportPath": str(path),
+        },
+        tables=tables,
+        notes=[f"Report exported to {path}", *notes],
+        problems=problems,
     )
 
 
