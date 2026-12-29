@@ -495,8 +495,9 @@ def size_project(
         types = {t["id"]: t for t in objects.get("objects", [])}
         trial = _proposal(types, member_type, rows, not member_type)
         applied = apply_proposal(objects_text, bim_text, trial)
-        write_text(copied.file("objects"), applied["objectsText"])
-        write_text(copied.file("bim"), applied["bimText"])
+        # A temporary copy: SAEngine FEM may change every part of it.
+        write_text(copied.file("objects"), applied["objectsText"], whole=True)
+        write_text(copied.file("bim"), applied["bimText"], whole=True)
         step = StepResult("derive")
         _derive(copied, step)  # Run All's own derive step
         fem = copied.file("fem")

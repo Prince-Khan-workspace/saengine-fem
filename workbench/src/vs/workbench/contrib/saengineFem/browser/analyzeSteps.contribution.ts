@@ -212,7 +212,7 @@ registerAnalyzePanel({
 		const memberRows: DataPanelRow[] = members.map(m => ({
 			id: str(m.id),
 			type: str(m.type),
-			status: str(m.status, 'Pass'),
+			status: str(m.status, '–'),
 			utilisation: num(m.utilisation) ?? '–',
 			governing: str(m.governing, '–'),
 			failingChecks: asStrings(m.failing).join(', ') || '–',
