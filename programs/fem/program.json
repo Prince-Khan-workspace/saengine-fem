@@ -1,0 +1,91 @@
+{
+	"id": "fem",
+	"name": "SAEngine FEM",
+	"version": "0.1.0",
+	"product": {
+		"nameShort": "SAEngine FEM",
+		"nameLong": "SAEngine FEM",
+		"applicationName": "saengine-fem",
+		"dataFolderName": ".saengine-fem",
+		"sharedDataFolderName": ".saengine-fem-shared",
+		"serverApplicationName": "saengine-fem-server",
+		"serverDataFolderName": ".saengine-fem-server",
+		"tunnelApplicationName": "saengine-fem-tunnel",
+		"urlProtocol": "saengine-fem",
+		"win32MutexName": "saengine-fem",
+		"win32DirName": "SAEngine FEM",
+		"win32NameVersion": "SAEngine FEM",
+		"win32RegValueName": "SAEngineFEM",
+		"win32AppUserModelId": "SAEngine.FEM",
+		"win32ShellNameShort": "SAEngine FEM",
+		"win32TunnelServiceMutex": "saengine-fem-tunnelservice",
+		"win32TunnelMutex": "saengine-fem-tunnel",
+		"win32x64AppId": "{{56D87BBB-039B-4EF5-9644-C95684B75A39}",
+		"win32arm64AppId": "{{D2A5374E-981D-455E-B9FA-517370AFD27C}",
+		"win32x64UserAppId": "{{328AA843-AD88-4F4E-877D-27511C85F4BF}",
+		"win32arm64UserAppId": "{{D7B2C04D-DDC1-4642-A441-FDCF20A70DED}",
+		"darwinBundleIdentifier": "org.saengine.fem",
+		"linuxDesktopName": "org.saengine.SAEngineFEM",
+		"linuxIconName": "saengine-fem",
+		"licenseUrl": "https://github.com/Prince-Khan-workspace/saengine-fem/blob/main/LICENSE",
+		"serverLicenseUrl": "https://github.com/Prince-Khan-workspace/saengine-fem/blob/main/LICENSE",
+		"reportIssueUrl": "https://github.com/Prince-Khan-workspace/saengine-fem/issues/new",
+		"saengineProgram": {
+			"id": "fem",
+			"name": "SAEngine FEM",
+			"parts": ["fem"],
+			"homePart": "fem"
+		},
+		"saengineUpdate": {
+			"releasesUrl": "https://api.github.com/repos/Prince-Khan-workspace/saengine-fem/releases?per_page=20",
+			"setupName": "SAEngine-FEM"
+		},
+		"saengineSetup": {
+			"homeUrl": "https://github.com/Prince-Khan-workspace/saengine-fem",
+			"fileTypes": false
+		}
+	},
+	"python": {
+		"project": "pyproject.toml",
+		"modules": [
+			"saengine.rpc.server",
+			"saengine.rpc.shared",
+			"saengine.rpc.programs.fem",
+			"saengine.store.service",
+			"saengine.fem.derive_project",
+			"saengine.fem.steel_sizing",
+			"saengine.fem.cost_optimisation",
+			"saengine.features.fem_analyze",
+			"opensees_studio.core",
+			"opensees_studio.run",
+			"pydantic",
+			"pygls",
+			"numpy",
+			"scipy.spatial",
+			"shapely",
+			"pyproj",
+			"openseespy.opensees",
+			"h5py",
+			"gmsh",
+			"sectionproperties",
+			"concreteproperties",
+			"ezdxf",
+			"openpyxl",
+			"dulwich"
+		]
+	},
+	"viewers": ["fem-viewer"],
+	"extensions": [
+		"configuration-editing",
+		"json",
+		"json-language-features",
+		"markdown-basics",
+		"markdown-language-features",
+		"media-preview",
+		"saengine-language-pack-bn",
+		"search-result",
+		"theme-defaults",
+		"theme-saengine",
+		"theme-seti"
+	]
+}

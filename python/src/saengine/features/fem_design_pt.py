@@ -32,6 +32,7 @@ from saengine.features import (
     text,
 )
 from saengine.features.fem_common import load_bim, load_materials, load_objects, load_settings
+from saengine.project import ownership
 
 _TENDON = text(
     "tendon",
@@ -471,15 +472,18 @@ def propose_tendon_layout_feature(ctx: FeatureContext, values: dict[str, Any]) -
             )
         except (TypeError, ValueError) as error:
             raise FeatureInputError(str(error)) from None
-    written = False
+    written, refused = False, None
     if bool(values.get("apply")) and ctx.root is not None:
         updated = prestress.apply_tendon_layout(bim, slab_id, proposal.tendons)
         data = updated.model_dump(mode="json", by_alias=True, exclude_none=True)
-        part_files.write(
-            ctx.root,
-            {"06 BIM/bim.json": json.dumps(data, indent="\t", ensure_ascii=False) + "\n"},
-        )
-        written = True
+        try:
+            part_files.write(
+                ctx.root,
+                {"06 BIM/bim.json": json.dumps(data, indent="\t", ensure_ascii=False) + "\n"},
+            )
+            written = True
+        except ownership.NotOwned as error:
+            refused = str(error)
     payload = proposal.to_dict()
     return result(
         summary={
@@ -512,7 +516,7 @@ def propose_tendon_layout_feature(ctx: FeatureContext, values: dict[str, Any]) -
                 payload["spans"],
             )
         ],
-        notes=[*problems, *payload["notes"]],
+        notes=[*problems, *([refused] if refused else []), *payload["notes"]],
     )
 
 

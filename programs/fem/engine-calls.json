@@ -1,0 +1,23 @@
+{
+	"calls": [
+		["project/validate", {}],
+		["fem/derive", {}],
+		["results/list", {}],
+		["results/view", {"key": {"$answer": "results/list", "at": "results.0.key"}}],
+		["fem/tableIndex", {}],
+		["fem/table", {"key": {"$answer": "fem/tableIndex", "at": "results.0.key"}, "table": {"$answer": "fem/tableIndex", "at": "results.0.tables.0.id"}}],
+		["fem/exportTables", {"path": "$OUT/tables.xlsx"}],
+		["fem/exportXlsx", {"path": "$OUT/one.xlsx", "sheets": [{"name": "A", "columns": ["a", "b"], "rows": [[1, 2], [3, 4]]}]}],
+		["fem/memberForces", {"member": "C1"}],
+		["design/required", {}],
+		["design/proposal", {}],
+		["design/applyProposal", {"proposal": {"$answer": "design/proposal", "at": ""}}],
+		["design/strutAndTieTemplate", {"template": "deepBeam"}],
+		["design/strutAndTie", {"model": {"$answer": "design/strutAndTieTemplate", "at": "model"}}],
+		["design/connectionFe", {}],
+		["design/ptProposeLayout", {"slabId": "S1"}],
+		["design/ptApplyLayout", {"slabId": "S1", "tendons": []}],
+		["office/optimise", {}],
+		["office/applyOptimisation", {"result": {"$answer": "office/optimise", "at": ""}}]
+	]
+}

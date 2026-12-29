@@ -38,6 +38,7 @@ import { FemModelEditorInput, FemModelEditorInputSerializer } from './femModelEd
 import { PUSHOVER_FILE } from './femDerivationBar.js';
 import { FemDisplayShow, FEM_SHOW_CHARTS_COMMAND, FEM_SHOW_MEMBER_COMMAND } from './femResultsBar.js';
 import { FemResultsEditor, FemResultsInput, FemResultsInputSerializer, IFemResultsEditorOptions, memberNames } from './femResultsView.js';
+import { registerOfficeTools } from '../../saengineOffice/browser/officeTools.contribution.js';
 
 Registry.as<IEditorPaneRegistry>(EditorExtensions.EditorPane).registerEditorPane(
 	EditorPaneDescriptor.create(
@@ -524,3 +525,5 @@ for (const [show, title] of [
 ] as readonly [FemDisplayShow, ReturnType<typeof localize2>][]) {
 	registerFemEditorCommand(`saengine.fem.display.${show}`, title, Codicon.graphLine, e => e.setResultDisplay(show));
 }
+
+registerOfficeTools('cost');

@@ -616,7 +616,7 @@ def extrema_type(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
 )
 def update_envelope(ctx: FeatureContext, values: dict[str, Any]) -> dict[str, Any]:
     """Read the last analysis again: the governing value of every force and the roof displacement."""
-    from saengine.pipeline.run_all import results_current
+    from saengine.pipeline.run_state import results_current
 
     _kept.clear()
     _, model_path = require_results(ctx)

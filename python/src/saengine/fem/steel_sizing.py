@@ -431,22 +431,20 @@ def size_project(
     """:func:`size_steel` on the project at ``project_root``: the first analysis is the
     project's current results (Run All or Analyse first), the later ones are run in a temporary
     copy of the project, which is removed afterwards. Returns the proposal, or ``{"error"}``."""
-    import importlib
     import shutil
     import tempfile
 
     from saengine.fem.design_gathering import gather
     from saengine.fem.proposal import apply_proposal
-
-    # The module: the package exports the function run_all under the same name.
-    run_all = importlib.import_module("saengine.pipeline.run_all")
+    from saengine.pipeline.analysis_run import StepFailure, StepResult, _derive, run_analysis
     from saengine.pipeline.design_mode import gathered as kept_gathering
+    from saengine.pipeline.run_state import results_current, results_folder
     from saengine.project.folder import open_project, write_text
 
     project = open_project(project_root)
     model = project.file("fem")
-    out_dir = run_all.results_folder(model)
-    if not out_dir.is_dir() or not run_all.results_current(model):
+    out_dir = results_folder(model)
+    if not out_dir.is_dir() or not results_current(model):
         return {
             "error": "Analyse the model first (Run All, or Analyse): Size Steel Members starts "
             "from the current analysis results."
@@ -499,17 +497,17 @@ def size_project(
         applied = apply_proposal(objects_text, bim_text, trial)
         write_text(copied.file("objects"), applied["objectsText"])
         write_text(copied.file("bim"), applied["bimText"])
-        step = run_all.StepResult("derive")
-        run_all._derive(copied, step)  # Run All's own derive step
+        step = StepResult("derive")
+        _derive(copied, step)  # Run All's own derive step
         fem = copied.file("fem")
-        outcome = run_all.run_analysis(fem)
+        outcome = run_analysis(fem)
         if outcome["status"] != "done":
             raise RuntimeError(outcome.get("message") or outcome["status"])
-        return list(gather(run_all.results_folder(fem), fem, False).collect.get("steel", []))
+        return list(gather(results_folder(fem), fem, False).collect.get("steel", []))
 
     try:
         return size_steel(objects.get("objects", []), analyse, opts, report)
-    except (RuntimeError, run_all.StepFailure, ValueError) as error:
+    except (RuntimeError, StepFailure, ValueError) as error:
         return {"error": f"Size Steel Members stopped: {error}"}
     finally:
         shutil.rmtree(work, ignore_errors=True)

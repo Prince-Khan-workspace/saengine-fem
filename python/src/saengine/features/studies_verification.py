@@ -73,7 +73,9 @@ def verification_sets(ctx: FeatureContext, values: dict) -> dict:
 )
 def benchmark_cases(ctx: FeatureContext, values: dict) -> dict:
     """List the engine's published verification cases in a selected category."""
-    from saengine.verification.cases import CASES
+    from saengine.library.verification_cases import cases as catalogue
+
+    CASES = catalogue()
 
     query = values["category"].strip().casefold()
     rows = [
@@ -610,7 +612,9 @@ def certification(ctx: FeatureContext, values: dict) -> dict:
 )
 def benchmark_library(ctx: FeatureContext, values: dict) -> dict:
     """Search the verification benchmark library by case identifier or title."""
-    from saengine.verification.cases import CASES
+    from saengine.library.verification_cases import cases as catalogue
+
+    CASES = catalogue()
 
     query = values["search"].strip().casefold()
     cases = [
@@ -652,7 +656,9 @@ def benchmark_library(ctx: FeatureContext, values: dict) -> dict:
 )
 def standard_cases(ctx: FeatureContext, values: dict) -> dict:
     """Validate selected identifiers against the engine verification case catalog."""
-    from saengine.verification.cases import BY_ID
+    from saengine.library.verification_cases import cases as catalogue
+
+    BY_ID = {case.id: case for case in catalogue()}
 
     ids = [item.strip() for item in values["ids"].split(",") if item.strip()]
     unknown = [item for item in ids if item not in BY_ID]

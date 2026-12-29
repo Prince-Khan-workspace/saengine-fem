@@ -24,6 +24,7 @@ import { CommandsRegistry, ICommandService } from '../../../../platform/commands
 import { IEditorOptions } from '../../../../platform/editor/common/editor.js';
 import { FileOperationResult, IFileService, toFileOperationResult } from '../../../../platform/files/common/files.js';
 import { IInstantiationService } from '../../../../platform/instantiation/common/instantiation.js';
+import { ownsPart, programOfPart, thisProgram } from '../../../../platform/saengine/common/program.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { defaultButtonStyles, defaultCheckboxStyles } from '../../../../platform/theme/browser/defaultStyles.js';
@@ -39,6 +40,7 @@ import { IWorkingCopyService } from '../../../services/workingCopy/common/workin
 import { EditorFrame, IEditorFrameStatus } from '../../saengineProject/browser/editorFrame.js';
 import { RibbonSelectModel } from '../../saengineRibbon/browser/ribbonControls.js';
 import { saveProjectEdits } from '../../saengineProject/browser/projectEdits.js';
+import { partName } from '../../saengineProject/browser/projectParts.js';
 import { analysisInputsStamp, femObjectsStamp, sourceStamp } from '../../../services/saengineProject/common/partSources.js';
 import { DESIGN_ANALYSIS_CHANGED_COMMAND, DESIGN_APPLY_COMMAND, DESIGN_CANCEL_PROPOSAL_COMMAND, DESIGN_PROPOSAL_COMMAND, DESIGN_SUMMARY_FILE, designArguments, designInputs, designInputsStamp, designSummaryStamp, IFemDesignReport, reportSummaryStamp, resultsFolder, runDesign, writeDesignSummary } from './femDesign.js';
 import { FACES_FILE, SSI_FILE, THERMAL_FILE } from './femDerivationBar.js';
@@ -640,6 +642,11 @@ export class FemDesignProposalEditor extends EditorPane {
 		this.render();
 	}
 
+	private objectsName(): string {
+		const part = partById('objects');
+		return part ? partName(part) : 'objects';
+	}
+
 	private async openObjects(): Promise<void> {
 		const model = this.resource;
 		if (model) {
@@ -686,6 +693,12 @@ export class FemDesignProposalEditor extends EditorPane {
 		const input = this.input instanceof FemDesignProposalInput ? this.input : undefined;
 		const proposal = this.model.applyRequest();
 		if (!model || !proposal || this.applying || !CommandsRegistry.getCommand(DESIGN_APPLY_COMMAND)) {
+			return;
+		}
+		if (!ownsPart(thisProgram, 'objects')) {
+			// The bars are values of the object types: a program that only reads those cannot save them.
+			this.problem = localize('femProposal.objectsElsewhere', "Nothing was changed: the bars are kept in the object types ({0}), which {1} only reads. Enter them there in {2}, or apply the proposal in SAEngine.", this.objectsName(), thisProgram!.name, programOfPart('objects')?.name ?? 'SAEngine');
+			this.render();
 			return;
 		}
 		const request = this.request;

@@ -142,11 +142,16 @@ export interface IReleasePanelOptions {
 	readonly bimText: string | undefined;
 	/** Runs a shared editing action on the building model (one undoable edit). */
 	readonly run: (step: IActionStep) => void;
+	/** Why the values cannot be changed here: they are shown, and this in place of the help. */
+	readonly readOnly?: string;
 }
 
 function stiffnessInput(row: HTMLElement, store: DisposableStore, options: IReleasePanelOptions, label: string, value: number | undefined, placeholder: string, step: (value: number | undefined) => IActionStep): HTMLInputElement {
 	const box = store.add(new InputBox(row, options.contextViewService, { inputBoxStyles: defaultInputBoxStyles, placeholder, ariaLabel: label }));
 	box.value = value === undefined ? '' : String(value);
+	if (options.readOnly) {
+		box.disable();
+	}
 	store.add(applyPropertyOnCommit(box.inputElement, typed => {
 		const parsed = parseStiffness(typed);
 		if (Number.isNaN(parsed)) {
@@ -178,7 +183,7 @@ export function renderEndReleases(panel: HTMLElement, member: string, store: Dis
 		appendPropertyNote(section, localize('femReleases.noBim', "Build the building model (6 BIM) first: end releases are stored there."));
 		return { section };
 	}
-	appendPropertyNote(section, localize('femReleases.help', "In the member axes. Empty: fixed; 0: released; a value: a spring (kN/m, kN·m/rad). Derive the model again to apply."));
+	appendPropertyNote(section, options.readOnly ?? localize('femReleases.help', "In the member axes. Empty: fixed; 0: released; a value: a spring (kN/m, kN·m/rad). Derive the model again to apply."));
 	const ends = $('.fem-releases-pair.fem-releases-ends');
 	append(ends, $('span', undefined, localize('femReleases.startHead', "Start (i)")));
 	append(ends, $('span', undefined, localize('femReleases.endHead', "End (j)")));
@@ -192,6 +197,9 @@ export function renderEndReleases(panel: HTMLElement, member: string, store: Dis
 			first ??= input;
 		}
 		appendPropertyRow(section, ACTION_LABELS[action], cells);
+	}
+	if (options.readOnly) {
+		return { section, first };
 	}
 	const buttons = append(section, $('.fem-releases-buttons'));
 	const pin = (end: MemberEnd, label: string) => {
@@ -219,7 +227,7 @@ export function renderPointSpring(panel: HTMLElement, at: readonly number[], sto
 		appendPropertyNote(section, localize('femReleases.springNoBim', "Build the building model (6 BIM) first: point springs are stored there."));
 		return { section };
 	}
-	appendPropertyNote(section, localize('femReleases.springHelp', "Springs to the ground along and about the global axes (empty: none), and a support. Derive the model again to apply."));
+	appendPropertyNote(section, options.readOnly ?? localize('femReleases.springHelp', "Springs to the ground along and about the global axes (empty: none), and a support. Derive the model again to apply."));
 	for (const key of SPRING_KEYS) {
 		const cell = $('.fem-releases-single');
 		const input = stiffnessInput(cell, store, options, SPRING_LABELS[key], spring.springs[key], localize('femReleases.none', "none"),
@@ -234,6 +242,7 @@ export function renderPointSpring(panel: HTMLElement, at: readonly number[], sto
 		{ text: localize('femReleases.supportFixed', "Fixed (all six held)") },
 	], supports.indexOf(spring.support), options.contextViewService, defaultSelectBoxStyles, { ariaLabel: localize('femReleases.supportAria', "Support at the joint") }));
 	const cell = $('.fem-releases-single');
+	select.setEnabled(!options.readOnly);
 	select.render(cell);
 	store.add(select.onDidSelect(({ index }) => options.run({ action: 'spring.set', params: { at: [...at], support: supports[index] } })));
 	appendPropertyRow(section, localize('femReleases.support', "Support"), cell);

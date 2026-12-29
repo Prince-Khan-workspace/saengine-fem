@@ -33,6 +33,7 @@ import { IProgressService, ProgressLocation } from '../../../../platform/progres
 import { IQuickInputService, IQuickPickItem } from '../../../../platform/quickinput/common/quickInput.js';
 import { csvText } from '../../../../platform/saengine/common/csv.js';
 import { FemTableCell, IFemCaseResults, IFemResultTable, IFemResultView } from '../../../../platform/saengine/common/femSolver.js';
+import { ownsPart, programOfPart, thisProgram } from '../../../../platform/saengine/common/program.js';
 import { IStorageService } from '../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
 import { defaultButtonStyles, defaultInputBoxStyles, defaultSelectBoxStyles } from '../../../../platform/theme/browser/defaultStyles.js';
@@ -1526,6 +1527,7 @@ export class FemModelEditor extends EditorPane {
 			contextViewService: this.contextViewService,
 			bimText: this.bimModel?.getValue(),
 			run: (step: IActionStep) => void this.runBuildingAction(step),
+			readOnly: ownsPart(thisProgram, 'bim') ? undefined : localize('femEditor.releasesElsewhere', "Kept in the building model, which {0} only reads: change it in {1}, then derive the model again.", thisProgram!.name, programOfPart('bim')?.name ?? 'SAEngine'),
 		};
 		if (selection.kind === 'element') {
 			const element = this.femModel.elements.find(e => e.id === selection.id);

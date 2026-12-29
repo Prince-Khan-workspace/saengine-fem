@@ -6,29 +6,25 @@
 import { IntervalTimer } from '../../../../base/common/async.js';
 import { CancellationToken } from '../../../../base/common/cancellation.js';
 import { Codicon } from '../../../../base/common/codicons.js';
-import { joinPath } from '../../../../base/common/resources.js';
 import { URI } from '../../../../base/common/uri.js';
-import { IModelService } from '../../../../editor/common/services/model.js';
 import { localize, localize2 } from '../../../../nls.js';
 import { Action2, registerAction2 } from '../../../../platform/actions/common/actions.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
-import { IBoqComputeRequest, IBuildingIfcRequest, IFemDeriveRequest, IFemSolverService, IMepServiceParams, IStructureGeometry, IStructureScriptResult, MepServiceMethod, OfficeMethod } from '../../../../platform/saengine/common/femSolver.js';
+import { IFemDeriveRequest, IFemSolverService } from '../../../../platform/saengine/common/femSolver.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { Extensions as ConfigurationExtensions, ConfigurationScope, IConfigurationRegistry } from '../../../../platform/configuration/common/configurationRegistry.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
-import { IFileService } from '../../../../platform/files/common/files.js';
 import { INotificationService } from '../../../../platform/notification/common/notification.js';
 import { Registry } from '../../../../platform/registry/common/platform.js';
-import { IWorkspaceTrustRequestService } from '../../../../platform/workspace/common/workspaceTrust.js';
 import { EditorResourceAccessor } from '../../../common/editor.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { Extensions as OutputExtensions, IOutputChannelRegistry } from '../../../services/output/common/output.js';
-import { ISaengineJobsService } from '../../../services/saengineProject/common/saengineJobs.js';
-import { ISaengineProjectService, partById } from '../../../services/saengineProject/common/saengineProject.js';
 import { resultsFolder } from '../browser/femResultsBar.js';
 import { CFD_CANCEL_COMMAND, CFD_DETECT_COMMAND, CFD_OPENFOAM_SETTING, CFD_RESULTS_COMMAND, CFD_START_COMMAND, CFD_STATUS_COMMAND, CFD_WRITE_COMMAND, CFD_WSL_SETTING } from '../browser/femCfdWind.js';
 import { FemModelEditorInput } from '../browser/femModelEditorInput.js';
+import { resolvePython } from '../../saengineProject/electron-browser/pythonRuntime.js';
 import { FEM_OUTPUT_CHANNEL_ID, FemAnalysisRunner } from './femAnalysisRunner.js';
+import { problemsOrResult } from '../../saengineProject/electron-browser/engineRequests.js';
 
 const category = localize2('saengine.category', "SAEngine");
 
@@ -91,129 +87,11 @@ registerAction2(class extends Action2 {
 });
 
 /**
- * Properties, interaction diagrams, moment-curvature and M-M contour of a designed section (the
- * Section Designer's text) with the Python models; the project's materials and code pack apply. Internal: the Section
- * Designer calls it by id.
- */
-CommandsRegistry.registerCommand('saengine.section.analyse', async (accessor, text: string, options?: {
-	capacity?: boolean;
-	surface?: boolean;
-	/** Moment-curvature: axial force [N, compression positive], neutral-axis angle [rad]. */
-	momentCurvature?: { axial: number; theta: number; tension?: boolean; steelLimit?: number };
-	/** Axial force [N] of the M-M contour. */
-	contourAt?: number;
-}) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	const projectRoot = accessor.get(ISaengineProjectService).project?.root.fsPath;
-	return accessor.get(IFemSolverService).engine(python, 'section/analyse', {
-		text, projectRoot, capacity: options?.capacity ?? true, surface: options?.surface ?? false,
-		momentCurvature: options?.momentCurvature, contourAt: options?.contourAt,
-	});
-});
-
-/**
- * Generates the building model (`bim.json` text) from the floor plan with the Python models.
- * Internal: the Building Model editor calls it by id.
- */
-/**
- * The building model as IFC with the Python models (IfcOpenShell), for the 3D view and IFC export.
- * Internal: the Building Model editor calls it by id.
- */
-CommandsRegistry.registerCommand('saengine.bim.ifc', async (accessor, request: IBuildingIfcRequest) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	const solver = accessor.get(IFemSolverService);
-	// The foundations are 9 Substructure's (once it is no longer the placeholder): the editors
-	// ask for the building model's IFC, and get the project's foundations with it.
-	const texts = projectTexts(accessor);
-	const substructureText = request.substructureText ?? await texts('substructure');
-	const settingsText = request.settingsText ?? await texts('settings');
-	// The coordination model of 7 MEP (equipment, plinths, sleeves, shafts) is in the 3D view too.
-	const mepText = request.mepText ?? await texts('mep');
-	// The architecture (walls, doors, windows, rooms) of 05 Floor Plan is in the 3D view too.
-	const architectureText = request.architectureText ?? await texts('architecture');
-	return solver.buildingIfc(python, { ...request, substructureText, settingsText, mepText, architectureText });
-});
-
-/** What the Architecture editor asks the backend to adopt from an architect's IFC. */
-interface IArchitectureImportRequest {
-	/** Absolute path of the IFC file. */
-	readonly path: string;
-	readonly architectureText?: string;
-	readonly floorPlanText: string;
-}
-
-/**
- * An architect's IFC (Revit, ArchiCAD) adopted into the architecture: `{architecture, summary}`
- * or `{problems}`. Internal: the Architecture editor calls it by id.
- */
-CommandsRegistry.registerCommand('saengine.architecture.importIfc', async (accessor, request: IArchitectureImportRequest) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'architecture/importIfc', request);
-});
-
-/**
- * The architecture's ramps checked against the ramp rules of the project's code pack
- * (`{architectureText}` -> `{pack, ramps, failing}` or `{problems}`). Internal: the Architecture
- * editor calls it by id.
- */
-CommandsRegistry.registerCommand('saengine.architecture.checkRamps', async (accessor, request: { readonly architectureText: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	const solver = accessor.get(IFemSolverService);
-	const settingsText = await projectTexts(accessor)('settings');
-	return solver.engine(python, 'architecture/ramps', { architectureText: request.architectureText, settingsText });
-});
-
-/**
- * An architect's DWG/DXF read for the layer-mapping step (`{path}` -> its layers, unit and a
- * preview, or `{problems}`). Internal: the Architecture editor calls it by id.
- */
-CommandsRegistry.registerCommand('saengine.architecture.inspectDrawing', async (accessor, request: { readonly path: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'architecture/inspectDrawing', request);
-});
-
-/**
- * An architect's DWG/DXF plan adopted onto one story with the mapping and placement chosen
- * (`IArchitectureImportRequest` and `options`): `{architecture, summary}` or `{problems}`.
- */
-CommandsRegistry.registerCommand('saengine.architecture.importDrawing', async (accessor, request: IArchitectureImportRequest & { readonly options: object }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'architecture/importDrawing', request);
-});
-
-/**
- * Reads the open project's part files by part id, with their unsaved edits (undefined without a
- * project or file). Take it from the accessor before the first await.
- */
-function projectTexts(accessor: ServicesAccessor): (part: string) => Promise<string | undefined> {
-	const root = accessor.get(ISaengineProjectService).project?.root;
-	const fileService = accessor.get(IFileService);
-	const modelService = accessor.get(IModelService);
-	return async id => {
-		// The architecture is a file of Part 5 beside the floor plan, not a part of its own.
-		const part = id === 'architecture' ? { folder: partById('floorPlan')!.folder, mainFile: 'architecture.json' } : partById(id);
-		if (!root || !part?.mainFile) {
-			return undefined;
-		}
-		const resource = joinPath(root, part.folder, part.mainFile);
-		const model = modelService.getModel(resource);
-		if (model) {
-			return model.getValue();
-		}
-		try {
-			return (await fileService.readFile(resource)).value.toString();
-		} catch {
-			return undefined;
-		}
-	};
-}
-
-/**
  * The analysis model derived from the building model and the project settings (`model.osmodel`
  * text). Internal: the FEM model editor calls it by id.
  */
 CommandsRegistry.registerCommand('saengine.fem.derive', async (accessor, request: IFemDeriveRequest) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).deriveFem(python, request);
 });
 
@@ -222,181 +100,20 @@ CommandsRegistry.registerCommand('saengine.fem.derive', async (accessor, request
  * Internal: the FEM model editor's results bar calls them by id.
  */
 CommandsRegistry.registerCommand('saengine.fem.resultList', async (accessor, model: URI) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).getResultList(python, resultsFolder(model).fsPath, model.fsPath);
 });
 
 CommandsRegistry.registerCommand('saengine.fem.resultView', async (accessor, model: URI, key: string, mode?: number) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).getResultView(python, resultsFolder(model).fsPath, model.fsPath, key, mode);
-});
-
-CommandsRegistry.registerCommand('saengine.bim.generateFromStructure', async (accessor, structureText: string, bimText?: string) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).generateBuildingFromStructure(python, structureText, bimText, accessor.get(ISaengineProjectService).project?.root.fsPath);
-});
-
-CommandsRegistry.registerCommand('saengine.bim.generate', async (accessor, floorPlanText: string, bimText?: string) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).generateBuilding(python, floorPlanText, bimText, accessor.get(ISaengineProjectService).project?.root.fsPath);
-});
-
-/**
- * Parametric shapes, geometry import and model scripts of the 3D structural modeller.
- * Internal: the modeller calls them by id.
- */
-CommandsRegistry.registerCommand('saengine.structure.shapeGeometry', async (accessor, shape: object) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).shapeGeometry(python, shape);
-});
-
-CommandsRegistry.registerCommand('saengine.structure.importGeometry', async (accessor, file: URI, options: object, objectsText?: string) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).importGeometry(python, file.fsPath, options, objectsText);
-});
-
-CommandsRegistry.registerCommand('saengine.structure.insertGeometry', async (accessor, structureText: string, geometry: IStructureGeometry) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).insertGeometry(python, structureText, geometry);
-});
-
-CommandsRegistry.registerCommand('saengine.structure.runScript', async (accessor, structureText: string, script: URI): Promise<IStructureScriptResult> => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	const solver = accessor.get(IFemSolverService);
-	// A script is code: only run it in a workspace the user trusts.
-	const trusted = await accessor.get(IWorkspaceTrustRequestService).requestWorkspaceTrust({
-		message: localize('structure.scriptTrust', "Model scripts run Python code from this project. Run them only if you trust its authors."),
-	});
-	if (!trusted) {
-		return { error: localize('structure.scriptUntrusted', "The script was not run: the workspace is not trusted."), output: '' };
-	}
-	return solver.runStructureScript(python, structureText, script.fsPath);
 });
 
 /** The RC member design checks of the model's last run. Internal: the results bar calls it by id. */
 CommandsRegistry.registerCommand('saengine.fem.design', async (accessor, model: URI) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).getDesignReport(python, resultsFolder(model).fsPath, model.fsPath);
 });
-
-/** The bill of quantities of the building model. Internal: the BOQ editor calls it by id. */
-CommandsRegistry.registerCommand('saengine.boq.compute', async (accessor, args: IBoqComputeRequest) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).computeBoq(python, args);
-});
-
-/**
- * The bill priced by the schedule of rates with its embodied carbon (`boq/cost`), the texts the
- * project's rates and carbon factors start from (`boq/templates`), and the bill written to an
- * Excel workbook (`boq/exportXlsx`). Internal: the BOQ editor and its export command call them by id.
- */
-CommandsRegistry.registerCommand('saengine.boq.cost', async (accessor, args: { boqText: string; ratesText?: string; carbonText?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'boq/cost', args);
-});
-
-CommandsRegistry.registerCommand('saengine.boq.templates', async accessor => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'boq/templates', {});
-});
-
-CommandsRegistry.registerCommand('saengine.boq.writeXlsx', async (accessor, target: URI, args: { boqText: string; ratesText?: string; carbonText?: string; title?: string; settingsText?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'boq/exportXlsx', { ...args, path: target.fsPath });
-});
-
-/** The design report of the project, PDF or Word. Internal: the report commands call it by id. */
-CommandsRegistry.registerCommand('saengine.report.build', async (accessor, args: { projectRoot: string; outPdf?: string; format?: 'pdf' | 'docx'; template?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).buildReport(python, args.projectRoot, args.outPdf, { format: args.format, template: args.template });
-});
-
-/** The report templates the project can print. Internal: the report commands call it by id. */
-CommandsRegistry.registerCommand('saengine.report.templates', async (accessor, args: { projectRoot: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).reportTemplates(python, args.projectRoot);
-});
-
-/** Writes a new report template into the project. Internal: the report commands call it by id. */
-CommandsRegistry.registerCommand('saengine.report.createTemplate', async (accessor, args: { projectRoot: string; id: string; base?: string; name?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).createReportTemplate(python, args.projectRoot, args.id, args.base, args.name);
-});
-
-/**
- * The calculation worksheets (`saengine.design.worksheets`): `{method, params}` with method one
- * of `worksheets/kinds`, `worksheets/calculate`, `worksheets/list`, `worksheets/create`.
- * Internal: the worksheet editor and commands call it by id.
- */
-CommandsRegistry.registerCommand('saengine.worksheets.request', async (accessor, method: 'worksheets/kinds' | 'worksheets/calculate' | 'worksheets/list' | 'worksheets/create', params: object) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, method, params ?? {});
-});
-
-/**
- * Alpha 9 L11, the office tools (`saengine.rpc.office`): `{method, params}` with method one of
- * {@link OfficeMethod}. Internal: the Office Tools editor and the BIM view's studies call it by id.
- */
-CommandsRegistry.registerCommand('saengine.office.request', async (accessor, method: OfficeMethod, params: object) => {
-	if (typeof method !== 'string' || !method.startsWith('office/')) {
-		throw new Error(`not an office tools method: ${String(method)}`);
-	}
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, method, params ?? {});
-});
-
-/** What the Substructure editor asks the backend: the project folder (its saved files are read), and the columns to size. */
-interface ISubstructureCommandArgs {
-	readonly projectRoot: string;
-	readonly columns?: readonly string[];
-	/** The editor's substructure, unsaved edits included. */
-	readonly substructureText?: string;
-}
-
-/** A backend answer of only `{problems}` becomes an error the caller shows. */
-function orThrow<T extends object>(result: T): T {
-	const { problems, foundations, substructure } = result as { problems?: unknown; foundations?: unknown; substructure?: unknown };
-	if (Array.isArray(problems) && problems.length && foundations === undefined && substructure === undefined) {
-		throw new Error(problems.map(String).join(' '));
-	}
-	return result;
-}
-
-/**
- * Part 9 Substructure: the design checks of the saved substructure, the sizing assistant, the
- * building model's footings as foundations (nothing written), and the one-time move of those
- * footings into a placeholder `substructure.json`. Internal: the Substructure editor and Run All
- * call them by id.
- */
-CommandsRegistry.registerCommand('saengine.substructure.report', async (accessor, args: ISubstructureCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return orThrow(await accessor.get(IFemSolverService).substructureReport(python, args.projectRoot));
-});
-
-CommandsRegistry.registerCommand('saengine.substructure.size', async (accessor, args: ISubstructureCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return orThrow(await accessor.get(IFemSolverService).substructureSize(python, args.projectRoot, args.columns, args.substructureText));
-});
-
-CommandsRegistry.registerCommand('saengine.substructure.migrate', async (accessor, args: ISubstructureCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return orThrow(await accessor.get(IFemSolverService).substructureMigrate(python, args.projectRoot));
-});
-
-CommandsRegistry.registerCommand('saengine.substructure.ensureMigrated', async (accessor, args: ISubstructureCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).substructureEnsure(python, args.projectRoot);
-});
-
-/** A backend answer of only `{problems}` (no report) becomes an error the caller shows. */
-function problemsOrResult<T extends object>(result: T, keys: readonly string[]): T {
-	const record = result as { readonly [key: string]: unknown };
-	const problems = record.problems;
-	if (Array.isArray(problems) && problems.length && keys.every(key => record[key] === undefined)) {
-		throw new Error(problems.map(String).join(' '));
-	}
-	return result;
-}
 
 /**
  * Fixed base against soil springs: derives and runs the fixed-base model beside the soil-spring
@@ -404,7 +121,7 @@ function problemsOrResult<T extends object>(result: T, keys: readonly string[]):
  * Internal: the FEM results bar and Run All call it by id.
  */
 CommandsRegistry.registerCommand('saengine.fem.ssiCompare', async (accessor, args: { readonly projectRoot: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return problemsOrResult(await accessor.get(IFemSolverService).ssiCompare(python, args.projectRoot), ['periods']);
 });
 
@@ -413,129 +130,8 @@ CommandsRegistry.registerCommand('saengine.fem.ssiCompare', async (accessor, arg
  * project's mesh and on one twice as coarse. Internal: Run All calls it by id.
  */
 CommandsRegistry.registerCommand('saengine.fem.meshCheck', async (accessor, args: { readonly projectRoot: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return problemsOrResult(await accessor.get(IFemSolverService).meshCheck(python, args.projectRoot), ['maxChangePercent', 'skipped']);
-});
-
-/** What the MEP editor asks the backend: the project folder (its saved files are read) and the editor's text of `mep.json`. */
-interface IMepCommandArgs {
-	readonly projectRoot: string;
-	readonly mepText?: string;
-	readonly allowance?: number;
-	readonly path?: string;
-	readonly tests?: readonly string[];
-	readonly issues?: readonly string[];
-}
-
-/**
- * Part 7 MEP: the coordination report (equipment loads, opening checks, clashes), the sleeves
- * that would coordinate the clashes, and what an MEP IFC model holds. Internal: the MEP editor
- * and Run All call them by id.
- */
-CommandsRegistry.registerCommand('saengine.mep.report', async (accessor, args: IMepCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return problemsOrResult(await accessor.get(IFemSolverService).mepReport(python, args.projectRoot, args.mepText), ['equipment', 'openings', 'clashes']);
-});
-
-CommandsRegistry.registerCommand('saengine.mep.suggestSleeves', async (accessor, args: IMepCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return problemsOrResult(await accessor.get(IFemSolverService).mepSuggestSleeves(python, args.projectRoot, args.mepText, args.allowance), ['openings']);
-});
-
-CommandsRegistry.registerCommand('saengine.mep.importIfc', async (accessor, args: IMepCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return problemsOrResult(await accessor.get(IFemSolverService).mepImportIfc(python, args.projectRoot, args.path ?? ''), ['path', 'elements']);
-});
-
-/**
- * Part 7 coordination: the multi-discipline clash tests with the issue workflow, BCF 3.0 export
- * and import, and the IDS checks. Internal: the MEP editor calls them by id.
- */
-CommandsRegistry.registerCommand('saengine.mep.coordinate', async (accessor, args: IMepCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return problemsOrResult(await accessor.get(IFemSolverService).mepCoordinate(python, args.projectRoot, args.mepText, args.tests), ['coordination']);
-});
-
-CommandsRegistry.registerCommand('saengine.mep.exportBcf', async (accessor, args: IMepCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return problemsOrResult(await accessor.get(IFemSolverService).mepExportBcf(python, args.projectRoot, args.path ?? '', args.mepText, args.issues), ['topics']);
-});
-
-CommandsRegistry.registerCommand('saengine.mep.importBcf', async (accessor, args: IMepCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return problemsOrResult(await accessor.get(IFemSolverService).mepImportBcf(python, args.projectRoot, args.path ?? '', args.mepText), ['coordination']);
-});
-
-CommandsRegistry.registerCommand('saengine.mep.checkIds', async (accessor, args: IMepCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return problemsOrResult(await accessor.get(IFemSolverService).mepCheckIds(python, args.projectRoot, args.mepText), ['coordination']);
-});
-
-/**
- * Part 7 plumbing (BNBC 2020 Part 8): the report (sizing, the tanks' design, the hydraulics, the
- * missing sleeves), the tanks and sleeves SAEngine proposes, and Table 8.5.1's occupancies.
- * Internal: the MEP editor's Plumbing view and Run All call them by id.
- */
-CommandsRegistry.registerCommand('saengine.plumbing.report', async (accessor, args: IMepCommandArgs & { designs?: boolean | 'cached' }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return problemsOrResult(await accessor.get(IFemSolverService).plumbingReport(python, args.projectRoot, args.mepText, args.designs), ['demand', 'checks']);
-});
-
-CommandsRegistry.registerCommand('saengine.plumbing.sizeTanks', async (accessor, args: IMepCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return problemsOrResult(await accessor.get(IFemSolverService).plumbingSizeTanks(python, args.projectRoot, args.mepText), ['tanks']);
-});
-
-CommandsRegistry.registerCommand('saengine.plumbing.sleeves', async (accessor, args: IMepCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return problemsOrResult(await accessor.get(IFemSolverService).plumbingSleeves(python, args.projectRoot, args.mepText), ['openings']);
-});
-
-CommandsRegistry.registerCommand('saengine.plumbing.occupancies', async accessor => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).plumbingOccupancies(python);
-});
-
-/**
- * Part 7 HVAC (BNBC 2020 Part 8 Chapter 2) and electrical (Chapter 1): the reports, the plant,
- * equipment and openings SAEngine proposes, and their tables. Internal: the MEP editor's HVAC
- * and Electrical views and Run All call them by id. `saengine.hvac.report` never starts
- * EnergyPlus (it is asked after every edit); `saengine.hvac.loads` runs it (a separate process
- * the backend runs in a worker thread) and stops it when its token is cancelled.
- */
-function registerMepService(id: string, method: MepServiceMethod, keys: readonly string[]): void {
-	CommandsRegistry.registerCommand(id, async (accessor, args?: IMepCommandArgs) => {
-		const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-		const params: IMepServiceParams = args ? { projectRoot: args.projectRoot, mepText: args.mepText } : {};
-		return problemsOrResult(await accessor.get(IFemSolverService).mepService(python, method, params), keys);
-	});
-}
-
-registerMepService('saengine.hvac.report', 'mep/hvacReport', ['zones', 'air']);
-registerMepService('saengine.hvac.proposePlant', 'mep/hvacProposePlant', ['plant']);
-registerMepService('saengine.hvac.ductOpenings', 'mep/hvacDuctOpenings', ['openings']);
-registerMepService('saengine.hvac.tables', 'mep/hvacTables', ['cities']);
-registerMepService('saengine.hvac.constructions', 'mep/hvacConstructions', ['wall']);
-registerMepService('saengine.electrical.report', 'mep/electricalReport', ['demand', 'checks']);
-registerMepService('saengine.electrical.proposeEquipment', 'mep/electricalProposeEquipment', ['equipment']);
-registerMepService('saengine.electrical.openings', 'mep/electricalOpenings', ['openings']);
-registerMepService('saengine.electrical.uses', 'mep/electricalUses', ['uses']);
-registerMepService('saengine.fire.report', 'mep/fireReport', ['requirements', 'checks']);
-registerMepService('saengine.fire.proposals', 'mep/fireProposals', ['tanks', 'pumps']);
-registerMepService('saengine.fire.openings', 'mep/fireOpenings', ['openings']);
-registerMepService('saengine.mep.systems', 'mep/systems', ['systems', 'issues']);
-
-CommandsRegistry.registerCommand('saengine.hvac.loads', async (accessor, args: IMepCommandArgs, token?: CancellationToken) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	const solver = accessor.get(IFemSolverService);
-	const cancel = token?.onCancellationRequested(() => {
-		solver.mepService(python, 'mep/hvacCancelLoads', {}).catch(() => { /* the run ends anyway */ });
-	});
-	try {
-		return problemsOrResult(await solver.mepService(python, 'mep/hvacLoads', { projectRoot: args.projectRoot, mepText: args.mepText }), ['zones', 'air']);
-	} finally {
-		cancel?.dispose();
-	}
 });
 
 /**
@@ -555,7 +151,7 @@ interface IDesignCommandArgs {
 }
 
 CommandsRegistry.registerCommand('saengine.design.required', async (accessor, args: IDesignCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'design/required', { outDir: args.outDir, projectPath: args.projectPath });
 });
 
@@ -564,12 +160,12 @@ CommandsRegistry.registerCommand('saengine.design.required', async (accessor, ar
  * solved and checked with the project's code pack, and a model to start from. Internal: called by id.
  */
 CommandsRegistry.registerCommand('saengine.design.strutAndTie', async (accessor, args: { readonly model: object; readonly projectPath?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'design/strutAndTie', { model: args.model, projectPath: args.projectPath });
 });
 
 CommandsRegistry.registerCommand('saengine.design.strutAndTieTemplate', async (accessor, args: { readonly template: string; readonly parameters?: object }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'design/strutAndTieTemplate', { template: args.template, parameters: args.parameters });
 });
 
@@ -593,7 +189,7 @@ function cfdMachine(accessor: ServicesAccessor): { openfoam: string; distributio
 }
 
 function cfdEngine(accessor: ServicesAccessor, method: 'cfd/detect' | 'cfd/write' | 'cfd/start' | 'cfd/status' | 'cfd/cancel' | 'cfd/results', params: object): Promise<unknown> {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, method, params);
 }
 
@@ -611,12 +207,12 @@ CommandsRegistry.registerCommand(CFD_RESULTS_COMMAND, (accessor, args: ICfdComma
  * id (femSeismicDesign.ts) before the design checks.
  */
 CommandsRegistry.registerCommand('saengine.fem.seismicDesign', async (accessor, args: IDesignCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'fem/seismicDesign', { outDir: args.outDir, projectPath: args.projectPath });
 });
 
 CommandsRegistry.registerCommand('saengine.fem.secondOrder', async (accessor, args: IDesignCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'fem/secondOrder', { outDir: args.outDir, projectPath: args.projectPath });
 });
 
@@ -627,31 +223,31 @@ CommandsRegistry.registerCommand('saengine.fem.secondOrder', async (accessor, ar
  * Internal: called by id.
  */
 CommandsRegistry.registerCommand('saengine.fem.storyResponse', async (accessor, model: URI) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'fem/storyResponse', { outDir: resultsFolder(model).fsPath, projectPath: model.fsPath });
 });
 
 /** Alpha 9 P4: the assessment of an existing building of a run (femResultsView.ts). Internal. */
 CommandsRegistry.registerCommand('saengine.fem.existingAssessment', async (accessor, model: URI) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'fem/existingAssessment', { outDir: resultsFolder(model).fsPath, projectPath: model.fsPath });
 });
 
 /** Alpha 9 L4: the nonlinear stability analysis (GMNIA, cables) of a run, kept or made anew (`run`). Internal. */
 CommandsRegistry.registerCommand('saengine.fem.nonlinearStability', async (accessor, model: URI, run?: boolean) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'fem/nonlinearStability', { outDir: resultsFolder(model).fsPath, projectPath: model.fsPath, run: !!run });
 });
 
 /** Alpha 9 L9: the bridges and special structures of Project Settings, kept beside the analysis model or computed anew (`run`). Internal. */
 CommandsRegistry.registerCommand('saengine.fem.specialStructures', async (accessor, model: URI, run?: boolean) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'special/structures', { projectPath: model.fsPath, run: !!run });
 });
 
 /** Alpha 9 L6: the finite element (CBFEM) check of a steel member's end connection. Internal. */
 CommandsRegistry.registerCommand('saengine.fem.connectionFe', async (accessor, model: URI, member?: string) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'design/connectionFe', { outDir: resultsFolder(model).fsPath, projectPath: model.fsPath, member });
 });
 
@@ -664,7 +260,7 @@ CommandsRegistry.registerCommand('saengine.fem.ptProposeLayout', async (accessor
 	readonly cover?: number;
 	readonly bandedDirection?: string;
 }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'design/ptProposeLayout', args);
 });
 
@@ -674,7 +270,7 @@ CommandsRegistry.registerCommand('saengine.fem.ptApplyLayout', async (accessor, 
 	readonly tendons: readonly object[];
 	readonly replaceExisting?: boolean;
 }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'design/ptApplyLayout', args);
 });
 
@@ -685,22 +281,22 @@ CommandsRegistry.registerCommand('saengine.fem.ptUpdateSettings', async (accesso
 	readonly volumeSurfaceRatio?: number;
 	readonly relaxationClass?: 'low' | 'normal';
 }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'design/ptUpdateSettings', args);
 });
 
 CommandsRegistry.registerCommand('saengine.fem.memberForces',async (accessor, model: URI, member: string) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'fem/memberForces', { outDir: resultsFolder(model).fsPath, projectPath: model.fsPath, member });
 });
 
 CommandsRegistry.registerCommand('saengine.fem.columnInteraction', async (accessor, model: URI, member?: string) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'fem/columnInteraction', { outDir: resultsFolder(model).fsPath, projectPath: model.fsPath, member });
 });
 
 CommandsRegistry.registerCommand('saengine.fem.exportXlsx', async (accessor, target: URI, sheets: readonly object[]) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'fem/exportXlsx', { path: target.fsPath, sheets });
 });
 
@@ -711,12 +307,12 @@ CommandsRegistry.registerCommand('saengine.fem.exportXlsx', async (accessor, tar
  * every second, stopped when its token is cancelled). Internal: called by id.
  */
 CommandsRegistry.registerCommand('saengine.fem.tableIndex', async (accessor, model: URI) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'fem/tableIndex', { outDir: resultsFolder(model).fsPath, projectPath: model.fsPath });
 });
 
 CommandsRegistry.registerCommand('saengine.fem.table', async (accessor, model: URI, key: string, table: string) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'fem/table', { outDir: resultsFolder(model).fsPath, projectPath: model.fsPath, key, table });
 });
 
@@ -736,7 +332,7 @@ interface IFemExportProgress {
 }
 
 CommandsRegistry.registerCommand('saengine.fem.exportTables', async (accessor, model: URI, target: URI, args: IFemExportTablesArgs, token?: CancellationToken) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	const solver = accessor.get(IFemSolverService);
 	const cancel = token?.onCancellationRequested(() => {
 		solver.engine(python, 'fem/exportCancel', {}).catch(() => { /* the export ends anyway */ });
@@ -766,7 +362,7 @@ CommandsRegistry.registerCommand('saengine.fem.exportTables', async (accessor, m
 });
 
 CommandsRegistry.registerCommand('saengine.design.proposal', async (accessor, args: IDesignCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	const options = {
 		mode: args.mode ?? 'byType',
 		...(args.diameters ? { diameters: args.diameters } : {}),
@@ -778,13 +374,13 @@ CommandsRegistry.registerCommand('saengine.design.proposal', async (accessor, ar
 // Stop Waiting on Design Reinforcement: the engine stops the proposals at their next check
 // (`saengine/cancelJobs`, R1-1 of re-walk 1); nothing to stop when the engine is not running.
 CommandsRegistry.registerCommand('saengine.design.cancelProposal', async accessor => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	const answer = await accessor.get(IFemSolverService).engine(python, 'saengine/cancelJobs', { methods: ['design/proposal'] }) as { cancelled?: number } | undefined;
 	return answer?.cancelled ?? 0;
 });
 
 CommandsRegistry.registerCommand('saengine.design.apply', async (accessor, args: { readonly objectsText: string; readonly bimText?: string | null; readonly floorPlanText?: string; readonly substructureText?: string; readonly proposal: object }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	return accessor.get(IFemSolverService).engine(python, 'design/applyProposal', {
 		objectsText: args.objectsText,
 		// A project without a building model: the backend applies to an empty one.
@@ -798,188 +394,7 @@ CommandsRegistry.registerCommand('saengine.design.apply', async (accessor, args:
 // R3-3: whether Run All would run the analysis again with these files (the stamp it keeps the
 // results by), for the Apply banner; null when the backend cannot tell.
 CommandsRegistry.registerCommand('saengine.design.analysisChanged', async (accessor, args: { readonly projectRoot: string; readonly objectsText: string; readonly bimText?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
+	const python = resolvePython(accessor);
 	const answer = await accessor.get(IFemSolverService).engine(python, 'design/analysisChanged', { projectRoot: args.projectRoot, objectsText: args.objectsText, ...(args.bimText !== undefined ? { bimText: args.bimText } : {}) }) as { changed?: unknown } | undefined;
 	return typeof answer?.changed === 'boolean' ? answer.changed : null;
-});
-
-/**
- * The structural drawings of `11 Exports/Drawings` (`saengine.pipeline.drawings`): generate
- * (detailing, bar bending schedule, sheet DXFs, the PDF set and the previews; seconds to minutes,
- * in a backend worker thread, its step shown in the window's progress), and list (the last
- * generation with what is out of date: reads files only). Internal: the Exports page, the sheet
- * previews and Run All call them by id (drawingsModel.ts).
- */
-interface IDrawingsCommandArgs {
-	readonly projectRoot: string;
-	readonly sheets?: readonly string[];
-	readonly size?: string;
-	/** The design checks Run All has just made, as JSON text (else the backend reads the last run's). */
-	readonly designReportText?: string;
-}
-
-interface IDrawingsProgress {
-	readonly running?: boolean;
-	readonly index?: number;
-	readonly count?: number;
-	readonly message?: string;
-}
-
-CommandsRegistry.registerCommand('saengine.drawings.generate', async (accessor, args: IDrawingsCommandArgs) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	const solver = accessor.get(IFemSolverService);
-	const params = {
-		projectRoot: args.projectRoot,
-		...(args.sheets?.length ? { sheets: args.sheets } : {}),
-		...(args.size ? { size: args.size } : {}),
-		...(args.designReportText ? { designReportText: args.designReportText } : {}),
-	};
-	return accessor.get(ISaengineJobsService).run({ title: localize('drawings.generating', "Generating drawings") }, async (_progress, job) => {
-		const poll = new IntervalTimer();
-		poll.cancelAndSet(() => {
-			solver.engine(python, 'drawings/progress', { projectRoot: args.projectRoot }).then(raw => {
-				const state = raw as IDrawingsProgress | undefined;
-				if (state?.running && state.message && state.index && state.count) {
-					job.report(localize('drawings.generatingStep', "{0} ({1} of {2})", state.message, state.index, state.count));
-				}
-			}, () => { /* the generation's own answer reports failures */ });
-		}, 700);
-		try {
-			return await solver.engine(python, 'drawings/generate', params);
-		} finally {
-			poll.dispose();
-		}
-	});
-});
-
-/**
- * Integrator glue: the backend of the structural import (structuralImportFlows.ts calls it by id,
- * `saengine.import.structural` `{path, destParent, name}`): `import/structural` writes the new
- * project into `<destParent>/<name>` (saengine.importers.project) and answers `{root, name,
- * format, report, problems, files}`, or `{error, problems}` when the file cannot be imported.
- */
-CommandsRegistry.registerCommand('saengine.import.structural', async (accessor, args: { readonly path: string; readonly destParent: string; readonly name?: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'import/structural', {
-		path: args.path,
-		destParent: args.destParent,
-		...(args.name ? { name: args.name } : {}),
-	});
-});
-
-/**
- * Integrator glue: the backend of the ETABS export (the Exports page calls it by id,
- * `saengine.export.e2k` `{projectRoot}`): `export/e2k` writes `11 Exports/ETABS/<project>.e2k`
- * and its export report (saengine.exporters.etabs) and answers `{path, reportPath, report}`, or
- * `{error}` when the project cannot be exported.
- */
-CommandsRegistry.registerCommand('saengine.export.e2k', async (accessor, args: { readonly projectRoot: string; readonly outPath?: string; readonly units?: 'kN-m' | 'N-mm'; readonly lateral?: 'loads' | 'coefficient' }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'export/e2k', {
-		projectRoot: args.projectRoot,
-		...(args.outPath ? { outPath: args.outPath } : {}),
-		...(args.units ? { units: args.units } : {}),
-		...(args.lateral ? { lateral: args.lateral } : {}),
-	});
-});
-
-/**
- * Alpha 9 L10: the backends of the fabrication exports (the Exports page calls them by id):
- * `saengine.export.shopDrawings`, `saengine.export.nc` and `saengine.export.bvbs` `{projectRoot}`
- * write the steel shop drawings, the DSTV NC files and the BVBS rebar files into `11 Exports`
- * (saengine.fabrication.export) and answer `{folder, files, notes, problems}`, or `{error}`.
- */
-for (const [command, method] of [
-	['saengine.export.shopDrawings', 'fabrication/shopDrawings'],
-	['saengine.export.nc', 'fabrication/nc'],
-	['saengine.export.bvbs', 'fabrication/bvbs'],
-] as const) {
-	CommandsRegistry.registerCommand(command, async (accessor, args: { readonly projectRoot: string }) => {
-		const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-		return accessor.get(IFemSolverService).engine(python, method, { projectRoot: args.projectRoot });
-	});
-}
-
-/**
- * Integrator glue: the backend of the Revit link (revitLink.ts calls them by id). `revit/export`
- * writes `11 Exports/Revit/<project>.exchange.json` (saengine.exporters.revit_link) and answers
- * `{path, counts, notes}`; `revit/preview` lists the changes in a file written back from Revit
- * (`{changes, counts, notes, source}`); `revit/apply` applies the picked ones to the floor plan
- * (`{applied, failed, backupPath, planPath, notes}`). Each answers `{error}` when it cannot.
- */
-CommandsRegistry.registerCommand('saengine.revit.export', async (accessor, args: { readonly projectRoot: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'revit/export', { projectRoot: args.projectRoot });
-});
-
-CommandsRegistry.registerCommand('saengine.revit.preview', async (accessor, args: { readonly projectRoot: string; readonly path: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'revit/preview', { projectRoot: args.projectRoot, path: args.path });
-});
-
-CommandsRegistry.registerCommand('saengine.revit.apply', async (accessor, args: { readonly projectRoot: string; readonly path: string; readonly changes: readonly string[] }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'revit/apply', { projectRoot: args.projectRoot, path: args.path, changes: [...args.changes] });
-});
-
-/**
- * Integrator glue: the backend of the New Project wizard (newBuildingWizard.ts calls it by id,
- * `saengine.library.generateBuilding` `{spec, destParent, name, site?}`): `library/generateBuilding`
- * generates the building from its grids and storeys into `<destParent>/<name>`
- * (saengine.project.new_building, saengine.library.generator), with the soil report's `site`
- * (its plot) when given, and answers `{root, name, notes, summary, settingsPatch, files}`, or
- * `{error}`.
- */
-CommandsRegistry.registerCommand('saengine.library.generateBuilding', async (accessor, args: { readonly spec: object; readonly destParent: string; readonly name?: string; readonly site?: object }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'library/generateBuilding', {
-		spec: args.spec,
-		destParent: args.destParent,
-		...(args.name ? { name: args.name } : {}),
-		...(args.site ? { site: args.site } : {}),
-	});
-});
-
-CommandsRegistry.registerCommand('saengine.drawings.list', async (accessor, args: { readonly projectRoot: string }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	return accessor.get(IFemSolverService).engine(python, 'drawings/list', { projectRoot: args.projectRoot });
-});
-
-/**
- * Issuing the drawing set (`drawings/issue`, saengine.pipeline.drawings.issue): every sheet drawn
- * again, those new or changed since their last issue with the new revision in their title block,
- * copied into `11 Exports/Drawings/Issued/<rev> <date>` with the drawing register. Minutes for a
- * large set, so the window's progress follows `drawings/progress` as for generate. The Exports
- * page calls it by id (drawingsModel.ts).
- */
-CommandsRegistry.registerCommand('saengine.drawings.issue', async (accessor, args: { readonly projectRoot: string;[key: string]: unknown }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	const solver = accessor.get(IFemSolverService);
-	return accessor.get(ISaengineJobsService).run({ title: localize('drawings.issuing', "Issuing drawings") }, async (_progress, job) => {
-		const poll = new IntervalTimer();
-		poll.cancelAndSet(() => {
-			solver.engine(python, 'drawings/progress', { projectRoot: args.projectRoot }).then(raw => {
-				const state = raw as IDrawingsProgress | undefined;
-				if (state?.running && state.message && state.index && state.count) {
-					job.report(localize('drawings.generatingStep', "{0} ({1} of {2})", state.message, state.index, state.count));
-				}
-			}, () => { /* the issue's own answer reports failures */ });
-		}, 700);
-		try {
-			return await solver.engine(python, 'drawings/issue', { ...args });
-		} finally {
-			poll.dispose();
-		}
-	});
-});
-
-/**
- * The current sheets as DWG (`drawings/dwg`): LibreDWG's dxf2dwg, a separate GPL program of the
- * setup's DWG component, run by the backend as its own process (never linked).
- */
-CommandsRegistry.registerCommand('saengine.drawings.dwg', async (accessor, args: { readonly projectRoot: string; readonly sheets?: readonly string[] }) => {
-	const python = accessor.get(IInstantiationService).createInstance(FemAnalysisRunner).resolvePython();
-	const solver = accessor.get(IFemSolverService);
-	return accessor.get(ISaengineJobsService).run({ title: localize('drawings.writingDwg', "Writing DWG drawings") }, () =>
-		solver.engine(python, 'drawings/dwg', { projectRoot: args.projectRoot, ...(args.sheets?.length ? { sheets: args.sheets } : {}) }));
 });

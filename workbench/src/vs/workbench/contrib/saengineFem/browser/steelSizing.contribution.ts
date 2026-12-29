@@ -18,6 +18,7 @@ import { Action2, registerAction2 } from '../../../../platform/actions/common/ac
 import { ContextKeyExpr } from '../../../../platform/contextkey/common/contextkey.js';
 import { ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { Severity } from '../../../../platform/notification/common/notification.js';
+import { ownsPart, programOfPart, thisProgram } from '../../../../platform/saengine/common/program.js';
 import { IEditorService } from '../../../services/editor/common/editorService.js';
 import { openEngineDataPanel } from '../../saengineProject/browser/engineDataPanelInput.js';
 import { DataPanelRow, DataPanelValues, IDataPanelContext, IEngineDataPanelDescriptor, registerEngineDataPanel } from '../../saengineProject/browser/engineDataPanelRegistry.js';
@@ -85,6 +86,11 @@ async function applyProposal(ctx: IDataPanelContext, groups: readonly string[] |
 	}
 	if (groups !== 'all' && !groups.length) {
 		ctx.notificationService.notify({ severity: Severity.Info, message: localize('steelSizing.noneTicked', "Tick the rows to apply in the Proposed sections table.") });
+		return;
+	}
+	if (!ownsPart(thisProgram, 'objects')) {
+		// The sections are values of the object types, and a member of its own section moves in the building model.
+		ctx.notificationService.notify({ severity: Severity.Info, message: localize('steelSizing.objectsElsewhere', "Nothing was changed: the sections are kept in the object types, which {0} only reads. Enter them there in {1}, or apply the proposal in SAEngine.", thisProgram!.name, programOfPart('objects')?.name ?? 'SAEngine') });
 		return;
 	}
 	const outcome = await ctx.actionsService.run([{ action: 'design.steel.apply', params: { proposal, groups } }], { apply: true });
