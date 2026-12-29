@@ -1,0 +1,39 @@
+/*---------------------------------------------------------------------------------------------
+ *  Copyright (c) SAEngine contributors. All rights reserved.
+ *  Licensed under the AGPL-3.0-only license. See LICENSE in the repository root for license information.
+ *--------------------------------------------------------------------------------------------*/
+
+import { $, append } from '../../../../base/browser/dom.js';
+import { combinedDisposable, IDisposable } from '../../../../base/common/lifecycle.js';
+import { ICommandService } from '../../../../platform/commands/common/commands.js';
+import { appendPropertyHeading } from '../../saengineProject/browser/editorFrame.js';
+import { appendPlannedFeatureChip } from '../../saengineProject/browser/plannedFeatureEditor.js';
+
+/**
+ * Ids of the FEM part's planned features: analyses and designs from guides other than BNBC
+ * 2020, shown in this MVP without computing anything. They are registered in
+ * `saengineFem.contribution.ts`; the panels show chips to their pages where they will appear.
+ */
+export const FemPlanned = {
+	/** Alpha 9 L7: what stays planned of the special members: membranes of any number of corners, with masts and ridge cables (cutting patterns are built). */
+	membranePatterns: 'fem.membranePatterns',
+	/** Alpha 9 L9: what stays planned of the bridges and special structures (the core is built: Project Settings, Bridges and Special Structures). */
+	bridgeStages: 'fem.bridgeStages',
+	specialStructuresMore: 'fem.specialStructuresMore',
+} as const;
+
+/**
+ * A row of "Planned" chips, under a Properties panel heading when `heading` is given. The
+ * caller registers the returned disposable with the panel's contents.
+ */
+export function appendPlannedChips(parent: HTMLElement, heading: string | undefined, ids: readonly string[], commandService: ICommandService): IDisposable {
+	// B10-28 / FL-6: folded under their heading, so the chips do not push the results down.
+	let host = parent;
+	if (heading) {
+		host = append(parent, $('details.fem-planned'));
+		const summary = append(host, $('summary'));
+		appendPropertyHeading(summary, `${heading} (${ids.length})`);
+	}
+	const row = append(host, $('.fem-planned-chips'));
+	return combinedDisposable(...ids.map(id => appendPlannedFeatureChip(row, id, commandService)));
+}
